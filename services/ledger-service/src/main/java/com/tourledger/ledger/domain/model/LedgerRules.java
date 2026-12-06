@@ -7,6 +7,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 
 /**
@@ -16,6 +17,8 @@ import java.util.UUID;
  * BookingConfirmed   Dr 2100 Customer deposits  Cr 4000 Revenue              (sell price: deposit becomes revenue)
  *                    Dr 5000 Cost of sales      Cr 2000 Payable[supplier]    (cost, one pair per supplier)
  * PaymentRefunded    Dr 2100 Customer deposits  Cr 1000 Cash
+ * BookingCancelled   Dr 4000 Revenue            Cr 2100 Customer deposits    (the part refunded is no longer revenue)
+ *                    Dr 2000 Payable[supplier]  Cr 5000 Cost of sales        (cost minus penalty is no longer owed)
  * SupplierPayout     Dr 2000 Payable[supplier]  Cr 1000 Cash
  * </pre>
  * Every pair balances on its own, so the entries can arrive in any order (the topics are independent): customer
@@ -25,6 +28,16 @@ import java.util.UUID;
 public final class LedgerRules {
 
     private LedgerRules() {
+    }
+
+    /** A cancelled line: what we owed its supplier and the penalty we still owe after cancelling. */
+    public record CancelledCost(String supplierId, Money cost, Money penalty) {
+
+        /** The part of the payable that goes away: cost minus penalty (never negative). */
+        public Money released() {
+            Money released = cost.minus(penalty);
+            return released.isNegative() ? Money.zero(cost.currency()) : released;
+        }
     }
 
     /** A supplier's cost on a confirmed booking. Several lines of one supplier are summed into one payable. */
@@ -57,6 +70,41 @@ public final class LedgerRules {
         return new JournalEntry(UUID.randomUUID(), "BookingConfirmed:" + bookingId, EntryType.BOOKING_CONFIRMED,
                 eventId, bookingId, null, businessDate, "Booking " + bookingId + " confirmed: revenue and supplier costs",
                 postings);
+    }
+
+    /**
+     * Reverses what a cancellation takes back: revenue for the refunded part, and each supplier's payable for the
+     * cost it no longer charges. Penalties stay as revenue and cost (passed through at cost). Empty if nothing moves
+     * (no refund and every penalty equals the cost): a journal entry needs at least two postings.
+     */
+    public static Optional<JournalEntry> bookingCancelled(UUID eventId, UUID bookingId, Money customerRefund,
+                                                          List<CancelledCost> lines, LocalDate businessDate) {
+        List<Posting> postings = new ArrayList<>();
+        if (customerRefund.isPositive()) {
+            postings.add(Posting.debit(Account.REVENUE, customerRefund));
+            postings.add(Posting.credit(Account.CUSTOMER_DEPOSITS, customerRefund));
+        }
+        released(lines).forEach((supplier, released) -> {
+            postings.add(Posting.debit(Account.SUPPLIER_PAYABLE, released, supplier.supplierId()));
+            postings.add(Posting.credit(Account.COST_OF_SALES, released));
+        });
+        if (postings.isEmpty()) {
+            return Optional.empty();
+        }
+        return Optional.of(new JournalEntry(UUID.randomUUID(), "BookingCancelled:" + bookingId,
+                EntryType.BOOKING_CANCELLED, eventId, bookingId, null, businessDate,
+                "Booking " + bookingId + " cancelled: refunded revenue and released supplier costs reversed", postings));
+    }
+
+    /** Released cost per (supplier, currency), only where something is released. */
+    public static Map<SupplierCost, Money> released(List<CancelledCost> lines) {
+        Map<SupplierCost, Money> sums = new LinkedHashMap<>();
+        for (CancelledCost c : lines) {
+            if (c.released().isPositive()) {
+                sums.merge(new SupplierCost(c.supplierId(), Money.zero(c.cost().currency())), c.released(), Money::plus);
+            }
+        }
+        return sums;
     }
 
     public static JournalEntry supplierPayout(UUID payoutId, String supplierId, Money amount, LocalDate businessDate) {

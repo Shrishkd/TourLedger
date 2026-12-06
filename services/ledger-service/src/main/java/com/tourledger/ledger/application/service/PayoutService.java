@@ -53,14 +53,20 @@ class PayoutService implements RunPayoutsUseCase {
                     k -> new ArrayList<>()).add(o);
         }
         List<PayoutView> done = new ArrayList<>();
-        bySupplierAndCurrency.values().forEach(group -> done.add(pay(group, runDate)));
+        for (List<UnpaidObligation> group : bySupplierAndCurrency.values()) {
+            Money net = group.stream().map(UnpaidObligation::amount).reduce(Money::plus).orElseThrow();
+            if (net.isPositive()) {
+                done.add(pay(group, net, runDate));
+            }
+            // net <= 0: cancellations outweigh what we owe (the supplier owes us). Nothing is paid; the obligations
+            // stay open and are set off against the supplier's next bookings.
+        }
         return done;
     }
 
-    private PayoutView pay(List<UnpaidObligation> group, LocalDate runDate) {
+    private PayoutView pay(List<UnpaidObligation> group, Money total, LocalDate runDate) {
         UnpaidObligation first = group.getFirst();
-        Money total = group.stream().map(UnpaidObligation::amount).reduce(Money::plus).orElseThrow();
-        List<UUID> bookingIds = group.stream().map(UnpaidObligation::bookingId).toList();
+        List<UUID> bookingIds = group.stream().map(UnpaidObligation::bookingId).distinct().toList();
         LocalDate valueDate = calendars.forCountry(first.supplierCountry()).nextWorkingDayOnOrAfter(runDate);
 
         UUID payoutId = UUID.randomUUID();
@@ -70,8 +76,9 @@ class PayoutService implements RunPayoutsUseCase {
                 valueDate, bookingIds);
         payables.insertPayout(payout, entry.id());
         int marked = payables.markPaid(first.supplierId(), total.currencyCode(), bookingIds, payoutId);
-        if (marked != bookingIds.size()) {
-            throw new IllegalStateException("payout " + payoutId + " would pay " + bookingIds.size()
+        if (marked != group.size()) {
+            // e.g. a cancellation adjustment arrived between listing and marking: retry on the next run
+            throw new IllegalStateException("payout " + payoutId + " would settle " + group.size()
                     + " obligations but only " + marked + " were still unpaid; run rolled back");
         }
         events.payoutCompleted(payout);

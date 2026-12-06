@@ -5,6 +5,7 @@ import com.tourledger.ledger.application.port.out.JournalRepository;
 import com.tourledger.ledger.application.port.out.PayablesRepository;
 import com.tourledger.ledger.domain.model.JournalEntry;
 import com.tourledger.ledger.domain.model.LedgerRules;
+import com.tourledger.ledger.domain.model.LedgerRules.CancelledCost;
 import com.tourledger.ledger.domain.model.LedgerRules.SupplierCost;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -12,6 +13,7 @@ import org.springframework.transaction.annotation.Transactional;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
 import java.util.List;
+import java.util.Optional;
 
 /**
  * One transaction per fact: journal entry + (for confirmations) supplier obligations. The entry's source key is the
@@ -39,7 +41,31 @@ class LedgerRecorder implements RecordLedgerEventUseCase {
             case PaymentRefunded e -> append(LedgerRules.paymentRefunded(e.eventId(), e.refundId(), e.bookingId(),
                     e.amount(), e.pspReference(), businessDate));
             case BookingConfirmed e -> confirmed(e, businessDate);
+            case BookingCancelled e -> cancelled(e, businessDate);
         };
+    }
+
+    /**
+     * Balances on its own, like every rule, so it may even be booked before the BookingConfirmed it reverses (that one
+     * could be sitting in a retry topic): the negative obligation then simply waits for the positive one, and payouts
+     * pay the net amount.
+     */
+    private Outcome cancelled(BookingCancelled e, LocalDate businessDate) {
+        List<CancelledCost> lines = e.lines().stream()
+                .map(l -> new CancelledCost(l.supplierId(), l.cost(), l.penalty())).toList();
+        Optional<JournalEntry> entry = LedgerRules.bookingCancelled(e.eventId(), e.bookingId(), e.customerRefund(),
+                lines, businessDate);
+        if (entry.isEmpty()) {
+            return Outcome.RECORDED;   // nothing moves: the penalties are the full cost and nothing is refunded
+        }
+        if (!journal.append(entry.get())) {
+            return Outcome.DUPLICATE;
+        }
+        LedgerRules.released(lines).forEach((supplier, released) -> {
+            payables.upsertSupplier(supplier.supplierId(), null);
+            payables.addCancellationAdjustment(e.bookingId(), supplier.supplierId(), released, entry.get().id());
+        });
+        return Outcome.RECORDED;
     }
 
     private Outcome confirmed(BookingConfirmed e, LocalDate businessDate) {

@@ -1,6 +1,7 @@
 package com.tourledger.ledger.domain.model;
 
 import com.tourledger.kernel.money.Money;
+import com.tourledger.ledger.domain.model.LedgerRules.CancelledCost;
 import com.tourledger.ledger.domain.model.LedgerRules.SupplierCost;
 import org.junit.jupiter.api.Test;
 
@@ -64,6 +65,33 @@ class LedgerRulesTest {
         assertThat(payout.postings()).containsExactly(
                 new Posting(Account.SUPPLIER_PAYABLE, eur(400_00), "HTL-1"),
                 new Posting(Account.CASH, eur(-400_00), null));
+    }
+
+    @Test
+    void cancellationReversesRefundedRevenueAndReleasedCostPerSupplier() {
+        // sold 1000, hotel cost 300 + 100 (penalty 100 on the first line), coach cost 200 (free): refund 900
+        JournalEntry entry = LedgerRules.bookingCancelled(UUID.randomUUID(), BOOKING, eur(900_00), List.of(
+                new CancelledCost("HTL-1", eur(300_00), eur(100_00)),
+                new CancelledCost("BUS-1", eur(200_00), eur(0)),
+                new CancelledCost("HTL-1", eur(100_00), eur(0))), DAY).orElseThrow();
+
+        assertThat(entry.sourceKey()).isEqualTo("BookingCancelled:" + BOOKING);
+        assertThat(entry.type()).isEqualTo(EntryType.BOOKING_CANCELLED);
+        assertThat(entry.postings()).containsExactly(
+                new Posting(Account.REVENUE, eur(900_00), null),
+                new Posting(Account.CUSTOMER_DEPOSITS, eur(-900_00), null),
+                new Posting(Account.SUPPLIER_PAYABLE, eur(300_00), "HTL-1"),   // 400 owed, 100 penalty stays owed
+                new Posting(Account.COST_OF_SALES, eur(-300_00), null),
+                new Posting(Account.SUPPLIER_PAYABLE, eur(200_00), "BUS-1"),
+                new Posting(Account.COST_OF_SALES, eur(-200_00), null));
+    }
+
+    @Test
+    void cancellationThatMovesNothingBooksNothing() {
+        assertThat(LedgerRules.bookingCancelled(UUID.randomUUID(), BOOKING, eur(0),
+                List.of(new CancelledCost("HTL-1", eur(300_00), eur(300_00))), DAY)).isEmpty();
+        // a penalty above the cost never turns into a negative release
+        assertThat(new CancelledCost("HTL-1", eur(100_00), eur(150_00)).released()).isEqualTo(eur(0));
     }
 
     @Test

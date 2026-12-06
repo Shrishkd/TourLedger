@@ -1,10 +1,12 @@
 package com.tourledger.ledger.adapter.in.messaging;
 
+import com.tourledger.events.booking.BookingCancelled;
 import com.tourledger.events.booking.BookingConfirmed;
 import com.tourledger.events.payment.PaymentCaptured;
 import com.tourledger.events.payment.PaymentRefunded;
 import com.tourledger.kernel.money.Money;
 import com.tourledger.ledger.application.port.in.RecordLedgerEventUseCase.LedgerEvent;
+import com.tourledger.ledger.application.port.in.RecordLedgerEventUseCase.CancelledLine;
 import com.tourledger.ledger.application.port.in.RecordLedgerEventUseCase.Line;
 import io.confluent.kafka.serializers.AbstractKafkaSchemaSerDeConfig;
 import io.confluent.kafka.serializers.KafkaAvroDeserializer;
@@ -48,6 +50,11 @@ class LedgerEventDecoder {
                     e.getMetadata().getEventId(), e.getBookingId(), money(e.getTotalSellPrice()),
                     e.getLines().stream().map(l -> new Line(l.getSupplierId(), l.getSupplierCountry(),
                             money(l.getCost()))).toList(),
+                    e.getMetadata().getOccurredAt());
+            case BookingCancelled e -> new com.tourledger.ledger.application.port.in.RecordLedgerEventUseCase.BookingCancelled(
+                    e.getMetadata().getEventId(), e.getBookingId(), money(e.getCustomerRefund()),
+                    e.getLines().stream().map(l -> new CancelledLine(l.getSupplierId(), money(l.getCost()),
+                            money(l.getPenalty()))).toList(),
                     e.getMetadata().getOccurredAt());
             case null, default -> null;
         });

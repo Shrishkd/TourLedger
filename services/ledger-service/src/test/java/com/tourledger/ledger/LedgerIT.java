@@ -2,7 +2,9 @@ package com.tourledger.ledger;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.github.tomakehurst.wiremock.WireMockServer;
+import com.tourledger.events.booking.BookingCancelled;
 import com.tourledger.events.booking.BookingConfirmed;
+import com.tourledger.events.booking.CancelledLine;
 import com.tourledger.events.common.BookingLine;
 import com.tourledger.events.common.EventMetadata;
 import com.tourledger.events.common.Money;
@@ -303,7 +305,104 @@ class LedgerIT {
                 .param("k", key).query(String.class).list(), l -> l.size() == 1 && l.getFirst().contains("PoisonMessage"));
     }
 
+    // ------------------------------------------------------------------ Phase 5: cancellations
+
+    @Test
+    void cancellationReversesRefundedRevenueAndReleasedCostsOnce() {
+        UUID booking = UUID.randomUUID();
+        UUID paymentId = UUID.randomUUID();
+        String hotel = "HTL-" + UUID.randomUUID();
+        String coach = "BUS-" + UUID.randomUUID();
+        BookingLine hotelLine = line(hotel, "FR", 400_00);
+        BookingLine coachLine = line(coach, "FR", 200_00);
+        send(PAYMENT_EVENTS, booking, captured(paymentId, booking, 1_000_00, "psp_" + UUID.randomUUID(), Instant.now()));
+        send(BOOKING_EVENTS, booking, confirmed(booking, 1_000_00, Instant.now(), hotelLine, coachLine));
+        // the hotel keeps a 100.00 penalty, the coach was cancelled in time: the customer gets 900.00 back
+        BookingCancelled cancelled = cancelled(booking, 900_00, 100_00,
+                cancelledLine(hotelLine, 100_00), cancelledLine(coachLine, 0));
+        send(BOOKING_EVENTS, booking, cancelled);
+        send(BOOKING_EVENTS, booking, cancelled);                                        // redelivery
+        send(PAYMENT_EVENTS, booking, refunded(paymentId, booking, 900_00, "psp_rf_" + UUID.randomUUID(), Instant.now()));
+
+        await().atMost(WAIT).until(() -> entryCount(booking) == 4);
+        await().during(Duration.ofSeconds(1)).atMost(Duration.ofSeconds(4)).until(() -> entryCount(booking) == 4);
+
+        assertThat(sumForBooking(booking, "2100")).isZero();             // nothing left on deposit
+        assertThat(sumForBooking(booking, "1000")).isEqualTo(100_00);    // we keep the penalty...
+        assertThat(sumForBooking(booking, "4000")).isEqualTo(-100_00);   // ...as revenue...
+        assertThat(sumForBooking(booking, "5000")).isEqualTo(100_00);    // ...passed through to the hotel at cost
+        assertThat(supplierBalance(hotel)).isEqualTo(-100_00);           // we still owe the hotel its penalty
+        assertThat(supplierBalance(coach)).isZero();
+        assertThat(rest.getForObject("/api/v1/trial-balance", JsonNode.class).get("EUR").asLong()).isZero();
+
+        JsonNode run = rest.postForObject("/api/v1/payouts/run?date=2027-01-04", null, JsonNode.class);
+        assertThat(run.findParents("supplierId").stream().filter(p -> p.get("supplierId").asText().equals(hotel))
+                .map(p -> p.get("amount").get("amountMinor").asLong())).containsExactly(100_00L);
+        assertThat(run.findValuesAsText("supplierId")).doesNotContain(coach);   // net zero: nothing to pay
+    }
+
+    @Test
+    void cancellationAfterThePayoutIsSetOffAgainstTheSuppliersNextPayout() {
+        String hotel = "HTL-" + UUID.randomUUID();
+        UUID first = UUID.randomUUID();
+        BookingLine firstLine = line(hotel, "FR", 300_00);
+        send(BOOKING_EVENTS, first, confirmed(first, 450_00, Instant.now(), firstLine));
+        await().atMost(WAIT).until(() -> entryCount(first) == 1);
+        assertThat(paidTo(hotel, rest.postForObject("/api/v1/payouts/run?date=2027-01-05", null, JsonNode.class)))
+                .containsExactly(300_00L);
+
+        // cancelled in time after we already paid: the hotel now owes us 300.00
+        send(BOOKING_EVENTS, first, cancelled(first, 450_00, 0, cancelledLine(firstLine, 0)));
+        await().atMost(WAIT).until(() -> entryCount(first) == 2);
+        assertThat(paidTo(hotel, rest.postForObject("/api/v1/payouts/run?date=2027-01-06", null, JsonNode.class)))
+                .isEmpty();
+        assertThat(rest.getForObject("/api/v1/payables", JsonNode.class).findParents("supplierId").stream()
+                .filter(p -> p.get("supplierId").asText().equals(hotel)).map(p -> p.get("unpaidMinor").asLong()))
+                .containsExactly(-300_00L);
+
+        // the next booking with that hotel is paid net
+        UUID second = UUID.randomUUID();
+        send(BOOKING_EVENTS, second, confirmed(second, 750_00, Instant.now(), line(hotel, "FR", 500_00)));
+        await().atMost(WAIT).until(() -> entryCount(second) == 1);
+        assertThat(paidTo(hotel, rest.postForObject("/api/v1/payouts/run?date=2027-01-07", null, JsonNode.class)))
+                .containsExactly(200_00L);
+        assertThat(supplierBalance(hotel)).isZero();
+    }
+
+    @Test
+    void cancellationBookedBeforeItsConfirmationStillBalances() {
+        UUID booking = UUID.randomUUID();
+        String guide = "GDE-" + UUID.randomUUID();
+        BookingLine guideLine = line(guide, "BE", 250_00);
+        // e.g. BookingConfirmed is waiting in a retry topic: every rule balances on its own, so order does not matter
+        send(BOOKING_EVENTS, booking, cancelled(booking, 300_00, 0, cancelledLine(guideLine, 0)));
+        await().atMost(WAIT).until(() -> entryCount(booking) == 1);
+        assertThat(rest.getForObject("/api/v1/trial-balance", JsonNode.class).get("EUR").asLong()).isZero();
+
+        send(BOOKING_EVENTS, booking, confirmed(booking, 300_00, Instant.now(), guideLine));
+        await().atMost(WAIT).until(() -> entryCount(booking) == 2);
+        assertThat(supplierBalance(guide)).isZero();
+        assertThat(sumForBooking(booking, "4000")).isZero();
+    }
+
     // ---------------------------------------------------------------------------------------------------------
+
+    private static List<Long> paidTo(String supplier, JsonNode run) {
+        return run.findParents("supplierId").stream().filter(p -> p.get("supplierId").asText().equals(supplier))
+                .map(p -> p.get("amount").get("amountMinor").asLong()).toList();
+    }
+
+    private static CancelledLine cancelledLine(BookingLine line, long penaltyMinor) {
+        return CancelledLine.newBuilder().setLineId(line.getLineId()).setSupplierId(line.getSupplierId())
+                .setCost(line.getCost()).setPenalty(eur(penaltyMinor)).build();
+    }
+
+    private static BookingCancelled cancelled(UUID booking, long refundMinor, long penaltyMinor, CancelledLine... lines) {
+        return BookingCancelled.newBuilder().setMetadata(metadata("BookingCancelled", Instant.now()))
+                .setBookingId(booking).setCustomerId("agency-42").setReason("test")
+                .setSupplierPenalty(eur(penaltyMinor)).setCustomerRefund(eur(refundMinor))
+                .setCancellationDate(LocalDate.now()).setLines(List.of(lines)).build();
+    }
 
     private static EventMetadata metadata(String type, Instant occurredAt) {
         return EventMetadata.newBuilder().setEventId(UUID.randomUUID()).setEventType(type).setOccurredAt(occurredAt)

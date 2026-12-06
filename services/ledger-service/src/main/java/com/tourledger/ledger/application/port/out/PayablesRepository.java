@@ -16,6 +16,13 @@ public interface PayablesRepository {
     void addObligation(UUID bookingId, String supplierId, Money amount, UUID journalEntryId);
 
     /**
+     * A cancellation reduces what we owe: stored as a NEGATIVE obligation ({@code -released}) next to the original,
+     * so the history stays (nothing is updated) and payouts pay the net. If the original was already paid out, the
+     * negative amount is set off against the supplier's next payout.
+     */
+    void addCancellationAdjustment(UUID bookingId, String supplierId, Money released, UUID journalEntryId);
+
+    /**
      * Serialises payout runs across instances (transaction-scoped advisory lock): two runs at once would pay the same
      * obligations twice.
      */
@@ -25,7 +32,7 @@ public interface PayablesRepository {
 
     void insertPayout(PayoutView payout, UUID journalEntryId);
 
-    /** @return obligations actually marked (a concurrent run may have taken some) */
+    /** @return obligations actually marked, positive and negative (a concurrent run may have taken some) */
     int markPaid(String supplierId, String currency, List<UUID> bookingIds, UUID payoutId);
 
     List<SupplierPayable> payables();

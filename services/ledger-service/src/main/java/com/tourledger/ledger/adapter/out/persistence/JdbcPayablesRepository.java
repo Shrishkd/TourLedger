@@ -48,6 +48,21 @@ class JdbcPayablesRepository implements PayablesRepository {
     }
 
     @Override
+    public void addCancellationAdjustment(UUID bookingId, String supplierId, Money released, UUID journalEntryId) {
+        jdbc.sql("""
+                        INSERT INTO supplier_obligation (booking_id, supplier_id, currency, kind, amount_minor,
+                                                         journal_entry_id)
+                        VALUES (:bookingId, :supplierId, :currency, 'CANCELLATION', :amount, :entry)
+                        """)
+                .param("bookingId", bookingId)
+                .param("supplierId", supplierId)
+                .param("currency", released.currencyCode())
+                .param("amount", -released.amountMinor())
+                .param("entry", journalEntryId)
+                .update();
+    }
+
+    @Override
     public void lockPayoutRun() {
         jdbc.sql("SELECT 1 FROM (SELECT pg_advisory_xact_lock(hashtext('tourledger.ledger.payout-run'))) AS lock")
                 .query(Integer.class).single();
@@ -100,10 +115,12 @@ class JdbcPayablesRepository implements PayablesRepository {
     @Override
     public List<SupplierPayable> payables() {
         return jdbc.sql("""
-                        SELECT o.supplier_id, s.country, o.currency, sum(o.amount_minor) AS unpaid, count(*) AS bookings
+                        SELECT o.supplier_id, s.country, o.currency, sum(o.amount_minor) AS unpaid,
+                               count(DISTINCT o.booking_id) AS bookings
                           FROM supplier_obligation o JOIN supplier s ON s.id = o.supplier_id
                          WHERE o.payout_id IS NULL
                          GROUP BY o.supplier_id, s.country, o.currency
+                        HAVING sum(o.amount_minor) <> 0
                          ORDER BY o.supplier_id, o.currency
                         """)
                 .query((rs, i) -> new SupplierPayable(rs.getString("supplier_id"), rs.getString("country"),
@@ -116,8 +133,8 @@ class JdbcPayablesRepository implements PayablesRepository {
         String filter = supplierId == null ? "" : "WHERE p.supplier_id = :supplierId";
         var sql = jdbc.sql("""
                 SELECT p.id, p.supplier_id, s.country, p.amount_minor, p.currency, p.run_date, p.value_date,
-                       ARRAY(SELECT o.booking_id FROM supplier_obligation o WHERE o.payout_id = p.id
-                              ORDER BY o.created_at) AS booking_ids
+                       ARRAY(SELECT DISTINCT o.booking_id FROM supplier_obligation o WHERE o.payout_id = p.id)
+                           AS booking_ids
                   FROM payout p JOIN supplier s ON s.id = p.supplier_id
                 """ + filter + " ORDER BY p.created_at DESC LIMIT 200");
         if (supplierId != null) {
