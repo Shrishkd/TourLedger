@@ -188,6 +188,7 @@ stateDiagram-v2
     RESERVING --> COMPENSATING: a line REJECTED / deadline exceeded
     CHARGING --> CONFIRMING: PaymentCaptured
     CHARGING --> COMPENSATING: PaymentFailed
+    CHARGING --> CHARGING: no reply yet (no deadline while money may move)
     CONFIRMING --> COMPLETED: all lines CONFIRMED
     CONFIRMING --> COMPENSATING: confirm refused / deadline exceeded (adds RefundPayment)
     COMPENSATING --> COMPENSATED: every line RELEASED / REJECTED, refund done
@@ -211,8 +212,12 @@ stateDiagram-v2
 - Timeout budget: HTTP read timeout (2 s) × in-call retries (3) is far below the saga lease (30 s), so a slow call
   never outlives its lease.
 
+- `CHARGING` has **no deadline**: while a charge may still succeed, the saga waits instead of compensating
+  ([ADR-0014](adr/0014-payment-step-and-unknown-outcomes.md)). A booking is never `CONFIRMED` unpaid nor `FAILED`
+  while it holds the customer's money (aggregate + DB `CHECK` constraints).
+
 Full reasoning: [ADR-0001](adr/0001-orchestrated-saga.md), [ADR-0011](adr/0011-saga-execution-and-resilience.md),
-[ADR-0012](adr/0012-compensation-semantics.md).
+[ADR-0012](adr/0012-compensation-semantics.md), [ADR-0014](adr/0014-payment-step-and-unknown-outcomes.md).
 
 ---
 
@@ -228,7 +233,9 @@ Full reasoning: [ADR-0001](adr/0001-orchestrated-saga.md), [ADR-0011](adr/0011-s
 | Debezium → broker | Idempotent producer, `acks=all`, RF 3 / min ISR 2 | No loss of acknowledged writes, no broker-level duplicates |
 | Kafka → consumer side effect | `processed_event(event_id)` insert **in the same DB transaction** as the side effect, offset committed after | Effectively-once |
 | booking → supplier HTTP | Deterministic idempotency key per step + bounded retries | Effectively-once |
-| payment → PSP | Idempotency key forwarded to the PSP | Effectively-once (no double charge) |
+| saga → payment-service | `ChargeCustomer`/`RefundPayment` via the outbox; payment dedupes on the command's idempotency key (+ fingerprint) | Effectively-once |
+| payment → PSP | Idempotency key forwarded to the PSP; unknown outcome → status lookup by key before any new call | Effectively-once (no double charge) |
+| payment/booking events → ledger | Journal entry `source_key` unique (business fact), `ON CONFLICT DO NOTHING` | Effectively-once postings |
 | Failing / poison message | Non-blocking retry topics (1 s, 10 s, 60 s) → DLT → `dead_letter` table → replay API | Nothing dropped silently |
 
 **Where Kafka's own exactly-once is used:** idempotent producers everywhere and `isolation.level=read_committed` on
@@ -256,7 +263,11 @@ needs a transactional Connect setup. Correctness never depends on it. See [ADR-0
 | **Poison message** (undecodable) | Skips retries, goes straight to the DLT and the `dead_letter` table with its exact bytes | Inspected, replayed or discarded via the admin API; never silently dropped |
 | **Transient consumer failure** (e.g. unknown recipient) | Moves to retry topics (1 s, 10 s, 60 s) while the partition keeps flowing; then DLT | Replayed after the fix; other bookings are never blocked |
 | **Compensation cannot finish** (supplier keeps failing releases) | Retried with backoff, then saga parked in `NEEDS_ATTENTION`; booking stays `PENDING` | Never reported `FAILED` while a room may be held (G1); operator resumes with one idempotent call |
-| PSP **timeout** on charge | Payment `UNKNOWN`; status queried by idempotency key; never re-charged with a new key | No double charge (G3) |
+| PSP **timeout / lost response** on charge | Payment stays `PENDING` with `last_error`; next attempt asks the PSP by idempotency key, charges only if the PSP never saw it | No double charge, no false decline (G3); tested with a PSP that charges and then loses the response |
+| PSP **outage** | Payments wait in `PENDING` with backoff, listed by `GET /payments/unresolved`; saga waits in `CHARGING` | Nobody is declined because the PSP was down |
+| payment-service **crashes** between commit and PSP call | Recovery poller finds the due `PENDING` row and processes it under a lease | The command was recorded before it was acknowledged |
+| A code path writes an **unbalanced or modified** journal entry | Deferred trigger fails the commit; `UPDATE`/`DELETE` rejected by append-only triggers | The books cannot be corrupted, only appended to |
+| Ledger and payment side **disagree** on a day | Daily reconciliation stores `MISSING_IN_LEDGER` / `MISSING_IN_PAYMENTS` / `AMOUNT_MISMATCH` and publishes `ReconciliationCompleted` | Found within a day, per PSP reference; an unreachable report fails the run instead of claiming "balanced" |
 | Postgres down | Service readiness fails → gateway returns 503; nothing is acknowledged that wasn't persisted | RPO 0 for acknowledged requests |
 
 Phase 7 turns each row into an automated chaos test.
@@ -322,7 +333,7 @@ TourLedger/
 | 1 | Architecture, domain model, event catalogue, repo skeleton, local infra | ✅ |
 | 2 | booking-service + supplier-service, saga happy path | ✅ |
 | 3 | Compensation, outbox + Debezium, idempotent consumers, retries, DLT + replay (notification-service consumer) | ✅ |
-| 4 | payment-service + ledger-service, double-entry, reconciliation | ⏳ |
+| 4 | payment-service + ledger-service, saga CHARGING step, double-entry, reconciliation, payouts | ✅ |
 | 5 | Gateway, Keycloak JWT, Redis rate limiting, notification-service (email adapter, cancellations) | ⏳ |
 | 6 | OpenTelemetry, Prometheus, Grafana, Tempo dashboards | ⏳ |
 | 7 | k6 load tests, chaos tests, results report | ⏳ |

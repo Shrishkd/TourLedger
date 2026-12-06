@@ -5,10 +5,11 @@ be fully compensated**, and every cent is recorded in a **double-entry ledger**.
 load and chaos) distributed-systems fundamentals: sagas, the transactional outbox, CDC, idempotency, schema evolution,
 resilience and observability.
 
-> **Status: Phase 3 of 8.** The booking saga holds, confirms and **compensates** (releases every supplier that may
-> hold, then fails the booking). Events leave booking-service through a **transactional outbox + Debezium** and are
-> consumed by notification-service with **idempotency, non-blocking retries, a dead-letter store and replay**.
-> See the [roadmap](#roadmap).
+> **Status: Phase 4 of 8.** The booking saga holds suppliers, **charges the customer** through payment-service
+> (async Kafka commands, a simulated PSP with fault injection, unknown outcomes resolved by status lookup, never by
+> charging twice), confirms, or compensates and **refunds**. Every cent lands in an **append-only double-entry
+> ledger** whose balance is enforced by the database, reconciled daily against the payment side, with supplier
+> payouts value-dated on each supplier country's working days. See the [roadmap](#roadmap).
 
 ## Guarantees
 
@@ -83,17 +84,19 @@ Stop with `docker compose down` (add `-v` to wipe the database volume).
 
 ### Try the booking saga (Phase 2)
 
-Only Postgres is needed for Phase 2: `docker compose up -d postgres`. Then, in two terminals:
+Since Phase 4 the saga charges the customer through Kafka, so start the full platform (`docker compose up -d`),
+register the outbox connectors (see Phase 3 below) and run payment-service too:
 
 ```bash
 ./mvnw -pl services/supplier-service -am spring-boot:run      # :8102, seeds 2027 inventory
+./mvnw -pl services/payment-service  -am spring-boot:run      # :8103, simulated PSP
 ./mvnw -pl services/booking-service  -am spring-boot:run      # :8101, seeds demo tour EU-CLASSIC-27
 ```
 
 ```bash
 # Book the demo tour: hotel + coach in Paris (FR), guide in Brussels (BE). 202 Accepted + Location.
 curl -i -X POST localhost:8101/api/v1/bookings   -H 'Content-Type: application/json' -H 'Idempotency-Key: demo-order-0001' -d '{
-  "tourId": "7f3c0000-0000-4000-8000-000000000001", "customerId": "agency-42",
+  "tourId": "7f3c0000-0000-4000-8000-000000000001", "customerId": "agency-42", "paymentMethodToken": "tok_visa",
   "lines": [
     {"segmentId": "7f3c0000-0000-4000-8000-0000000000a1", "supplierType": "HOTEL", "supplierId": "HTL-PAR-001",
      "productCode": "DBL-STD", "serviceDate": "2027-05-03", "quantity": 20,
@@ -108,7 +111,7 @@ curl -i -X POST localhost:8101/api/v1/bookings   -H 'Content-Type: application/j
      "unitCost": {"amount": "250.00", "currency": "EUR"}, "unitSellPrice": {"amount": "300.00", "currency": "EUR"},
      "cancellationPolicy": {"freeCancellationWorkingDays": 2, "penaltyPercentAfterDeadline": 100}}]}'
 
-curl localhost:8101/api/v1/bookings/{id}                                         # PENDING → CONFIRMED, saga progress
+curl localhost:8101/api/v1/bookings/{id}                                         # PENDING → CONFIRMED, saga + payment
 curl 'localhost:8101/api/v1/bookings/{id}/cancellation-quote?date=2027-04-30'    # penalties on supplier working days
 
 # Make suppliers misbehave and watch the saga retry with the same keys (see "saga.lastError"):
@@ -148,6 +151,34 @@ curl -X PUT localhost:8105/api/v1/admin/contacts/agency-99 -H 'Content-Type: app
 curl -X POST localhost:8105/api/v1/admin/dead-letters/{id}/replay   # 409 if replayed twice
 ```
 
+### Try payments and the ledger (Phase 4)
+
+```bash
+./mvnw -pl services/payment-service -am spring-boot:run   # :8103, consumes tourledger.payment.commands
+./mvnw -pl services/ledger-service  -am spring-boot:run   # :8104, consumes booking + payment events
+./infra/debezium/register-connectors.sh                    # now also payment-outbox and ledger-outbox
+
+# Book as above. The saga goes RESERVING → CHARGING → CONFIRMING → COMPLETED; the booking shows payment CAPTURED.
+curl 'localhost:8103/api/v1/payments?bookingId={id}'
+curl 'localhost:8104/api/v1/journal-entries?bookingId={id}'   # PaymentCaptured + BookingConfirmed entries
+curl localhost:8104/api/v1/accounts                            # balances per account; trial balance is always 0
+curl localhost:8104/api/v1/payables                            # what is owed to which supplier
+
+# Declined card: "paymentMethodToken": "tok_decline_insufficient_funds" → holds released, booking FAILED
+# (reason PAYMENT_DECLINED). A supplier refusing to confirm after capture → RefundPayment → PaymentRefunded.
+
+# The double-charge trap: the PSP charges, then the response is lost. Payment stays PENDING, the next attempt
+# looks the charge up by idempotency key: one charge, one PaymentCaptured.
+curl -X PUT localhost:8103/api/v1/admin/psp-simulation -H 'Content-Type: application/json' \
+     -d '{"errorRate": 0.3, "lostResponseRate": 0.5, "latency": "PT0.2S"}'
+curl 'localhost:8103/api/v1/payments/unresolved?olderThan=PT10S'   # what an on-call engineer watches
+
+# Supplier payouts, value-dated on the supplier's working day (25 Dec 2026 is a French holiday → 28 Dec)
+curl -X POST 'localhost:8104/api/v1/payouts/run?date=2026-12-25'
+# Reconcile a UTC day: ledger cash movements vs payment-service's settlement report, by PSP reference
+curl -X POST "localhost:8104/api/v1/reconciliations?date=$(date -u +%F)"
+```
+
 The whole outbox path can also be checked without compose, against a real Debezium in Testcontainers
 (~2.5 GB of Docker memory):
 
@@ -160,7 +191,7 @@ The whole outbox path can also be checked without compose, against a real Debezi
 ```
 libs/shared-kernel      Money, WorkingDayCalendar (no dependencies)
 libs/event-schemas      Avro schemas = event catalogue as code (+ convention tests)
-libs/messaging          idempotent consumer (processed_event), dead-letter store, replay + admin API
+libs/messaging          outbox writer, idempotent consumer (processed_event), dead-letter store, replay + admin API
 services/*              six Spring Boot services, hexagonal packages (domain / application / adapter)
 infra/                  topic script, Postgres init, Debezium connector configs
 docs/                   architecture, domain model, event catalogue, ADRs
@@ -217,6 +248,34 @@ docs/                   architecture, domain model, event catalogue, ADRs
   `swagger-annotations` 2.1 from the Schema Registry client breaking `/v3/api-docs`, and the replay producer ignoring
   Testcontainers' `@ServiceConnection` (built from `KafkaProperties` instead of `KafkaConnectionDetails`).
 
+## What Phase 4 delivers
+
+- **Saga CHARGING step** ([ADR-0014](docs/adr/0014-payment-step-and-unknown-outcomes.md)): when every line is held,
+  one transaction records `CHARGE_REQUESTED` and writes `ChargeCustomer` to the outbox. `CHARGING` has **no
+  deadline**: the saga never compensates while a charge may still succeed. A booking is never `CONFIRMED` unpaid nor
+  `FAILED` while holding money (aggregate + DB `CHECK`s); compensation after capture refunds first. Replies are
+  applied in order with **blocking** retries, then a DLT.
+- **payment-service**: commands are recorded (`PENDING`) in one short transaction and the PSP is called after
+  commit, **outside any transaction**, under a lease. Dedup by idempotency key + request fingerprint (key reuse →
+  DLT), one live charge per booking (partial unique index). Unknown outcomes stay `PENDING` and are resolved by a
+  **status lookup by key** before any new call. Simulated PSP with outage / lost-response / latency injection;
+  unresolved-work and settlement-report APIs.
+- **ledger-service** ([ADR-0015](docs/adr/0015-double-entry-ledger.md)): signed double-entry postings,
+  **balance enforced by a deferred constraint trigger, append-only enforced by triggers**, one entry per business
+  fact (`source_key`), non-blocking retry topics. Supplier payouts under an advisory lock, value-dated on the
+  supplier country's working days. Daily reconciliation (trial balance + match by PSP reference) with stored
+  discrepancies and `ReconciliationCompleted`.
+- **Shared outbox** moved into `libs/messaging` (`OutboxWriter`, `MANDATORY` propagation), used by booking, payment
+  and ledger; Debezium connectors for all three. `BookingLine.supplierCountry` added (optional, FULL_TRANSITIVE).
+- **Tests**: payment ITs on Kafka + Postgres (duplicate command, decline, lost response → one charge, PSP outage →
+  pending → captured, refund + settlement report, key reuse and second charge → DLT, poison); ledger ITs (duplicates
+  booked once, refund, DB refuses unbalanced/updated/deleted entries, payouts on working days, reconciliation with
+  every discrepancy type, unreachable report → 502); saga ITs (declined, late reply, refund after refused confirm).
+- **Bugs the tests caught** (worth telling): a double `UPDATE` with the same version in one transaction (the second
+  hit its own optimistic lock and left sagas stuck in `RESERVING`); a stale Avro class still embedding the old
+  `BookingLine` schema (the new field vanished until a `clean` build); DLT error headers named differently for
+  blocking (`kafka_dlt-exception-*`) and non-blocking retries.
+
 ## Roadmap
 
 | Phase | Scope | Status |
@@ -224,7 +283,7 @@ docs/                   architecture, domain model, event catalogue, ADRs
 | 1 | Architecture, domain model, event catalogue, skeleton, local infra | ✅ |
 | 2 | booking-service + supplier-service, saga happy path | ✅ |
 | 3 | Compensation, outbox + Debezium, idempotent consumers, retries, DLT + replay | ✅ |
-| 4 | payment-service + ledger-service, double-entry, reconciliation | ⏳ |
+| 4 | payment-service + ledger-service, CHARGING step, double-entry, reconciliation, payouts | ✅ |
 | 5 | Gateway, Keycloak JWT, Redis rate limiting, notification-service (real e-mail, cancellations) | ⏳ |
 | 6 | OpenTelemetry, Prometheus, Grafana, Tempo dashboards | ⏳ |
 | 7 | k6 load tests (target ≥ 1,000 bookings/s), chaos tests, results report | ⏳ |

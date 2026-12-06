@@ -220,51 +220,74 @@ degrades into retries; that is measured in Phase 7, and the alternative (an atom
 
 ## 5. Payments context (payment-service, Phase 4)
 
+Two aggregates, both created by saga commands from Kafka ([ADR-0014](adr/0014-payment-step-and-unknown-outcomes.md)):
+
 ```mermaid
 stateDiagram-v2
-    [*] --> PENDING: request accepted (idempotency key stored)
-    PENDING --> CAPTURED: PSP success
-    PENDING --> FAILED: PSP decline
-    PENDING --> UNKNOWN: PSP timeout
-    UNKNOWN --> CAPTURED: status query
-    UNKNOWN --> FAILED: status query
-    CAPTURED --> REFUNDED: refund (full)
+    [*] --> PENDING: ChargeCustomer recorded (key + fingerprint stored)
+    PENDING --> PENDING: PSP failed / timed out<br/>(outcome unknown: back off, then LOOK UP by key)
+    PENDING --> CAPTURED: PSP captured (call or lookup)
+    PENDING --> DECLINED: PSP declined (call or lookup)
+    CAPTURED --> REFUNDED: RefundPayment succeeded (full refund)
 ```
 
-- `idempotency_record(key PK, request_hash, response, status)`: same key + same body returns the stored response.
-  Same key with a **different** body returns `422`, because reusing a key for another payment is a client bug.
-- A payment in `UNKNOWN` is resolved by querying the PSP with the same key, never by charging again.
+- **Payment**: one per `ChargeCustomer`; `idempotency_key` (`<sagaId>:charge`) is unique and is also the key sent to
+  the PSP. A request fingerprint (SHA-256 of booking, customer, amount, token) separates a **duplicate** (same key,
+  same content: no-op) from **key reuse** (same key, other content: rejected, dead-lettered).
+- **Refund**: one per `RefundPayment` (`<sagaId>:refund`), `PENDING → SUCCEEDED`. Only captured money can be
+  refunded, in its currency, up to the captured amount. A full refund moves the payment to `REFUNDED`.
+- `PENDING` covers both "not sent yet" and "sent, outcome unknown". Both are resolved the same way: ask the PSP by
+  key first, charge (with the same key) only if it has never seen it. Nothing is declined on a guess.
+- One live (non-declined) charge per booking, enforced by a partial unique index.
+- Settlement report (`GET /api/v1/reports/settlements?date=`): every capture (by `captured_at`) and completed refund
+  of a UTC day, with PSP references. A refunded payment still appears as a CHARGE on its capture day.
 
 ---
 
 ## 6. Accounting context (ledger-service, Phase 4)
 
+See [ADR-0015](adr/0015-double-entry-ledger.md).
+
 ### Chart of accounts (simplified, agency perspective)
 
 | Code | Account | Type |
 |---|---|---|
-| 1000 | Cash at PSP / bank | Asset |
+| 1000 | Cash (PSP clearing / bank) | Asset |
 | 2000 | Supplier payables (sub-ledger per supplier) | Liability |
 | 2100 | Customer deposits | Liability |
-| 4000 | Tour revenue | Revenue |
+| 4000 | Tour revenue | Income |
 | 5000 | Cost of sales (supplier costs) | Expense |
 
-### Postings per event (every entry sums to zero)
+### Postings per fact (signed minor units: debit +, credit −; every entry sums to zero per currency)
 
-| Event | Debit | Credit |
+| Fact (source key) | Debit | Credit |
 |---|---|---|
-| `PaymentCaptured` (amount A) | 1000 Cash A | 2100 Customer deposits A |
-| `BookingConfirmed` (sell S, cost C) | 2100 Customer deposits S · 5000 Cost of sales C | 4000 Revenue S · 2000 Supplier payables C |
-| `SupplierPayoutCompleted` (P) | 2000 Supplier payables P | 1000 Cash P |
-| `PaymentRefunded` (R) | 2100 Customer deposits R | 1000 Cash R |
+| `PaymentCaptured:<paymentId>` (amount A) | 1000 Cash A | 2100 Customer deposits A |
+| `BookingConfirmed:<bookingId>` (sell S, cost C per supplier) | 2100 Customer deposits S · 5000 Cost of sales C | 4000 Revenue S · 2000 Payables[supplier] C |
+| `PaymentRefunded:<refundId>` (R) | 2100 Customer deposits R | 1000 Cash R |
+| `SupplierPayout:<payoutId>` (P) | 2000 Payables[supplier] P | 1000 Cash P |
 
-Invariants: postings of one journal entry sum to zero per currency. Entries are **append-only**; a correction is a
-reversing entry, never an UPDATE. A journal entry is keyed by its source `eventId`, so a redelivered event cannot
-post twice.
+Invariants, enforced by `JournalEntry` **and** by database triggers:
+- ≥ 2 postings per entry, balanced per currency (deferred constraint trigger, checked at commit);
+- append-only: `UPDATE`/`DELETE`/`TRUNCATE` on `journal_entry`/`posting` are rejected; corrections are reversing
+  entries;
+- one entry per `source_key` (the business fact), so a redelivered or re-published event cannot post twice.
+
+Each rule balances on its own, so entries from the two topics may arrive in any order. Business date = UTC date of
+the fact's `occurredAt`.
 
 *Simplification:* revenue is recognised at confirmation. A production system recognises tour revenue at departure
 date (deferred revenue). Called out here so it can be explained rather than discovered.
 
 ### Payouts
-Supplier payouts are scheduled on the supplier's **working days** (`WorkingDayCalendar.nextWorkingDayOnOrAfter`),
-using the same shared-kernel calendar as cancellation deadlines.
+A payout run pays everything owed per supplier and currency (one transaction, advisory lock). Its **value date is
+the next working day in the supplier's country** (`WorkingDayCalendar.nextWorkingDayOnOrAfter`, holidays from
+`tourledger.calendars`), the same shared-kernel calendar as cancellation deadlines. The country comes from
+`BookingLine.supplierCountry`.
+
+### Reconciliation (per UTC business date)
+1. Trial balance per currency must be zero.
+2. Ledger cash postings with a PSP reference are matched to payment-service's settlement report by reference and
+   signed amount (charge +, refund −): `MISSING_IN_LEDGER`, `MISSING_IN_PAYMENTS`, `AMOUNT_MISMATCH`.
+3. The run and its discrepancies are stored; `ReconciliationCompleted` is published. An unreachable report fails
+   the run (502), it is never reported as balanced.

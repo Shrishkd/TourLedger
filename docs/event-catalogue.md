@@ -38,6 +38,16 @@ Per consuming service, so one consumer's poison message never blocks another's:
 e.g. `tourledger.booking.events.notification-service.retry-0`. Created by the consuming service at startup
 (same partitions and replication as the source). Poison messages (undecodable bytes) skip the retry topics.
 
+| Consumer | Source topic(s) | Retries | Why |
+|---|---|---|---|
+| notification-service | booking.events | non-blocking (retry topics) | notifications are independent |
+| ledger-service | booking.events, payment.events | non-blocking (retry topics) | every journal entry balances on its own, order irrelevant |
+| booking-service (saga replies) | payment.events | **blocking** (~30 s), then `….booking-service.dlt` | a refund reply must never overtake its capture |
+| payment-service | payment.commands | **blocking** (~30 s), then `….payment-service.dlt` | a refund command must never overtake its charge |
+
+Blocking consumers skip the retries for poison messages and rule violations (idempotency-key reuse, refused
+replies), see [ADR-0014](adr/0014-payment-step-and-unknown-outcomes.md).
+
 Note: non-blocking retry topics give up strict per-key ordering for the retried message. That is acceptable because
 every consumer is idempotent and state-machine guarded (a late `PaymentCaptured` for an already-failed saga is
 detected and refunded). Ordering-critical consumers (the saga reply listener) use **blocking** retries instead.
@@ -82,7 +92,7 @@ detected and refunded). Ordering-critical consumers (the saga reply listener) us
 
 ---
 
-## 3. The outbox table (one per producing service; booking's created in Phase 3 by `V2__compensation_and_outbox.sql`)
+## 3. The outbox table (one per producing service: booking, payment and ledger, written by `libs/messaging` `OutboxWriter`)
 
 ```sql
 CREATE TABLE outbox (
@@ -107,7 +117,9 @@ a schema violation fails the **business transaction** (fail fast, at the source)
 Connect; and Connect needs no Avro plugins. See [ADR-0002](adr/0002-transactional-outbox-with-debezium.md) and
 [ADR-0003](adr/0003-avro-schema-registry.md).
 
-Connector config: [`infra/debezium/connectors/booking-outbox.json`](../infra/debezium/connectors/booking-outbox.json).
+Connector configs: [`booking-outbox.json`](../infra/debezium/connectors/booking-outbox.json),
+[`payment-outbox.json`](../infra/debezium/connectors/payment-outbox.json),
+[`ledger-outbox.json`](../infra/debezium/connectors/ledger-outbox.json) (one slot and publication per database).
 Rows are purged by a retention job (kept 7 days for audit and debugging), not deleted in the same transaction.
 The whole relay path (Flyway publication + grant → Debezium → EventRouter → Kafka, byte-identical payload, `id` and
 `eventType` headers) is verified by the opt-in `OutboxDebeziumE2E` test (`mvn -Pe2e …`), using the committed
@@ -117,8 +129,12 @@ connector JSON and Postgres init script.
 
 | Table | Key | Purpose |
 |---|---|---|
-| `processed_event` | `(event_id, consumer)` | Idempotent consumer: inserted in the same transaction as the side effect; a conflict means "already done" |
+| `processed_event` | `(event_id, consumer)` | Idempotent consumer: inserted in the same transaction as the side effect; a conflict means "already done" (notification, booking) |
 | `dead_letter` | `id`; unique `(dlt_topic, dlt_partition, dlt_offset)` | Messages that exhausted retries or were poison: exact bytes + headers + error, status `PARKED → REPLAYED / DISCARDED` |
+
+payment-service and ledger-service deduplicate on a **business key** instead of `eventId`: the command's
+idempotency key, and the journal entry's `source_key` (`PaymentCaptured:<paymentId>` ...). That also catches the
+same fact re-sent under a new eventId.
 
 A replayed message carries the header `tourledger-replay-of: <deadLetterId>`; if it fails again, the new dead letter
 links to the old one (`replay_of`).
@@ -147,3 +163,12 @@ links to the old one (`replay_of`).
 - Subject naming: **`TopicRecordNameStrategy`** (`<topic>-<record full name>`), because a topic carries several
   record types. With the default `TopicNameStrategy`, the second event type on a topic would be rejected as
   "incompatible".
+
+### Evolution in practice (Phase 4)
+`BookingLine.supplierCountry` was added as `["null", "string"]` with `"default": null`: old consumers ignore it, new
+consumers reading old events get `null` (ledger then falls back to a Saturday/Sunday calendar for payouts).
+`BookingConfirmed.paymentId`, optional since Phase 1, is now filled.
+
+**Build gotcha:** `avro-maven-plugin` only regenerates schemas whose `.avsc` changed. A record that *embeds* the
+changed one (`BookingConfirmed` embeds `BookingLine`) keeps the old embedded schema in its generated `SCHEMA$`, so
+the new field silently disappears on serialisation. After changing a shared record, build with `clean`.
