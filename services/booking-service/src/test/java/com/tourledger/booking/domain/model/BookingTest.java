@@ -9,6 +9,7 @@ import org.junit.jupiter.api.Test;
 
 import java.time.LocalDate;
 import java.util.List;
+import java.util.UUID;
 
 import static com.tourledger.booking.domain.model.BookingFixtures.CALENDARS;
 import static com.tourledger.booking.domain.model.BookingFixtures.TOUR;
@@ -40,7 +41,7 @@ class BookingTest {
             LineRequest foreign = new LineRequest(SegmentId.newId(), SupplierType.HOTEL, "H", "P",
                     BookingFixtures.MON_3_MAY, 1, Money.of("1", "EUR"), Money.of("1", "EUR"), CancellationPolicy.nonRefundable());
 
-            assertThatThrownBy(() -> Booking.request(BookingId.newId(), TOUR, new CustomerId("c"), List.of(foreign)))
+            assertThatThrownBy(() -> Booking.request(BookingId.newId(), TOUR, new CustomerId("c"), "tok_visa", List.of(foreign)))
                     .isInstanceOf(DomainRuleViolation.class).hasMessageContaining("not part of tour");
         }
 
@@ -49,7 +50,7 @@ class BookingTest {
             LineRequest guideInParisOnBrusselsDay = new LineRequest(BookingFixtures.PARIS, SupplierType.GUIDE, "G", "P",
                     BookingFixtures.FRI_7_MAY, 1, Money.of("1", "EUR"), Money.of("1", "EUR"), CancellationPolicy.nonRefundable());
 
-            assertThatThrownBy(() -> Booking.request(BookingId.newId(), TOUR, new CustomerId("c"), List.of(guideInParisOnBrusselsDay)))
+            assertThatThrownBy(() -> Booking.request(BookingId.newId(), TOUR, new CustomerId("c"), "tok_visa", List.of(guideInParisOnBrusselsDay)))
                     .isInstanceOf(DomainRuleViolation.class).hasMessageContaining("outside segment Paris");
         }
 
@@ -58,13 +59,13 @@ class BookingTest {
             LineRequest chf = new LineRequest(BookingFixtures.PARIS, SupplierType.ENTRANCE, "LOUVRE", "ADULT",
                     BookingFixtures.TUE_4_MAY, 20, Money.of("20", "CHF"), Money.of("25", "CHF"), CancellationPolicy.nonRefundable());
 
-            assertThatThrownBy(() -> Booking.request(BookingId.newId(), TOUR, new CustomerId("c"), List.of(hotelParis(), chf)))
+            assertThatThrownBy(() -> Booking.request(BookingId.newId(), TOUR, new CustomerId("c"), "tok_visa", List.of(hotelParis(), chf)))
                     .isInstanceOf(DomainRuleViolation.class).hasMessageContaining("currency");
         }
 
         @Test
         void rejectsEmptyBooking() {
-            assertThatThrownBy(() -> Booking.request(BookingId.newId(), TOUR, new CustomerId("c"), List.of()))
+            assertThatThrownBy(() -> Booking.request(BookingId.newId(), TOUR, new CustomerId("c"), "tok_visa", List.of()))
                     .isInstanceOf(DomainRuleViolation.class);
         }
     }
@@ -79,6 +80,8 @@ class BookingTest {
             booking.lines().forEach(l -> booking.markHoldRequested(l.id()));
             booking.lines().forEach(l -> booking.markHoldSucceeded(l.id(), "HOLD-" + l.supplierId()));
             assertThat(booking.allLinesHeld()).isTrue();
+            booking.requestCharge();
+            booking.paymentCaptured(UUID.randomUUID());
 
             booking.lines().forEach(l -> booking.markLineConfirmed(l.id(), "CONF-" + l.supplierId()));
             booking.confirm();
@@ -165,6 +168,86 @@ class BookingTest {
     }
 
     @Nested
+    class Payment {
+
+        @Test
+        void chargeIsRequestedOnlyOnceEveryLineIsHeld() {
+            Booking booking = newBooking();
+            BookingLine first = booking.lines().getFirst();
+            booking.markHoldRequested(first.id());
+            booking.markHoldSucceeded(first.id(), "H");
+
+            assertThatThrownBy(booking::requestCharge).isInstanceOf(DomainRuleViolation.class)
+                    .hasMessageContaining("every supplier line is held");
+            assertThat(booking.payment()).isEqualTo(PaymentState.NOT_REQUESTED);
+        }
+
+        @Test
+        void unpaidBookingCannotBeConfirmedEvenWithEveryLineConfirmed() {
+            Booking booking = allHeld();
+            booking.requestCharge();
+            booking.lines().forEach(l -> booking.markLineConfirmed(l.id(), "C"));
+
+            assertThatThrownBy(booking::confirm).isInstanceOf(DomainRuleViolation.class)
+                    .hasMessageContaining("payment is CHARGE_REQUESTED");
+        }
+
+        @Test
+        void bookingCannotFailWhileCustomerMoneyMayBeWithUs() {
+            Booking booking = allHeld();
+            booking.requestCharge();
+            booking.lines().forEach(l -> booking.markLineReleased(l.id()));   // inventory is back, money is not
+            // charge sent, answer unknown: the money twin of a timed-out hold
+            assertThatThrownBy(() -> booking.fail("x")).hasMessageContaining("customer payment is CHARGE_REQUESTED");
+
+            booking.paymentCaptured(UUID.randomUUID());
+            assertThatThrownBy(() -> booking.fail("x")).hasMessageContaining("customer payment is CAPTURED");
+
+            booking.requestRefund();
+            assertThatThrownBy(() -> booking.fail("x")).hasMessageContaining("customer payment is REFUND_REQUESTED");
+
+            booking.paymentRefunded();
+            booking.fail("SUPPLIER_CONFIRM_REFUSED");
+            assertThat(booking.status()).isEqualTo(BookingStatus.FAILED);
+        }
+
+        @Test
+        void declinedPaymentLetsTheBookingFailOnceHoldsAreReleased() {
+            Booking booking = allHeld();
+            booking.requestCharge();
+            booking.paymentDeclined("INSUFFICIENT_FUNDS");
+            booking.lines().forEach(l -> booking.markLineReleased(l.id()));
+
+            booking.fail("PAYMENT_DECLINED");
+
+            assertThat(booking.status()).isEqualTo(BookingStatus.FAILED);
+            assertThat(booking.paymentDeclineCode()).contains("INSUFFICIENT_FUNDS");
+        }
+
+        @Test
+        void duplicateCaptureIsIgnoredButASecondPaymentIsRefused() {
+            Booking booking = allHeld();
+            booking.requestCharge();
+            UUID paymentId = UUID.randomUUID();
+
+            assertThat(booking.paymentCaptured(paymentId)).isTrue();
+            assertThat(booking.paymentCaptured(paymentId)).isFalse();      // redelivered reply
+            assertThatThrownBy(() -> booking.paymentCaptured(UUID.randomUUID()))
+                    .isInstanceOf(IllegalStateTransitionException.class);
+            assertThat(booking.paymentId()).contains(paymentId);
+        }
+
+        private Booking allHeld() {
+            Booking booking = newBooking();
+            booking.lines().forEach(l -> {
+                booking.markHoldRequested(l.id());
+                booking.markHoldSucceeded(l.id(), "H");
+            });
+            return booking;
+        }
+    }
+
+    @Nested
     class Cancellation {
 
         @Test
@@ -208,13 +291,15 @@ class BookingTest {
         }
 
         private Booking confirmedBooking() {
-            Booking booking = Booking.request(BookingId.newId(), TOUR, new CustomerId("agency-42"),
+            Booking booking = Booking.request(BookingId.newId(), TOUR, new CustomerId("agency-42"), "tok_visa",
                     List.of(hotelParis(), coachParis(), guideBrussels()));
             booking.lines().forEach(l -> {
                 booking.markHoldRequested(l.id());
                 booking.markHoldSucceeded(l.id(), "H");
-                booking.markLineConfirmed(l.id(), "C");
             });
+            booking.requestCharge();
+            booking.paymentCaptured(UUID.randomUUID());
+            booking.lines().forEach(l -> booking.markLineConfirmed(l.id(), "C"));
             booking.confirm();
             return booking;
         }

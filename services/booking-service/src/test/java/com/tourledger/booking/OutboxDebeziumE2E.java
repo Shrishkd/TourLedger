@@ -2,6 +2,7 @@ package com.tourledger.booking;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.github.tomakehurst.wiremock.WireMockServer;
+import com.tourledger.commands.payment.ChargeCustomer;
 import com.tourledger.events.booking.BookingConfirmed;
 import com.tourledger.events.booking.BookingRequested;
 import io.confluent.kafka.serializers.AbstractKafkaSchemaSerDeConfig;
@@ -72,10 +73,13 @@ import static org.awaitility.Awaitility.await;
  */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
         "tourledger.saga.poll-interval=200ms",
-        "tourledger.outbox.schema-registry-url=mock://booking-e2e"
+        "tourledger.outbox.schema-registry-url=" + OutboxDebeziumE2E.REGISTRY,
+        "tourledger.kafka.partitions=1",
+        "tourledger.kafka.replication-factor=1"
 })
 class OutboxDebeziumE2E {
 
+    static final String REGISTRY = "mock://booking-e2e";
     private static final Path REPO = Path.of("../..").toAbsolutePath().normalize();
     private static final String TOPIC = "tourledger.booking.events";
     private static final String TOUR = "7f3c0000-0000-4000-8000-000000000001";
@@ -131,6 +135,7 @@ class OutboxDebeziumE2E {
         registry.add("spring.datasource.username", () -> "booking");
         registry.add("spring.datasource.password", () -> "booking");
         registry.add("tourledger.supplier-client.base-url", supplier::baseUrl);
+        registry.add("spring.kafka.bootstrap-servers", kafka::getBootstrapServers);   // payment replies
     }
 
     @AfterAll
@@ -144,19 +149,23 @@ class OutboxDebeziumE2E {
     @Autowired
     private JdbcClient jdbc;
 
+    private FakePaymentService payments;
+
     @Test
     void bookingEventsTravelFromTheOutboxTableToKafkaThroughDebezium() throws Exception {
         registerConnector();   // after Flyway ran (context is up): the publication and the grant exist now
+        payments = new FakePaymentService(jdbc, kafka.getBootstrapServers(), REGISTRY);
 
         String bookingId = requestBooking();
         await().atMost(Duration.ofSeconds(30)).until(
                 () -> rest.getForObject("/api/v1/bookings/{id}", JsonNode.class, bookingId).get("status").asText(),
                 "CONFIRMED"::equals);
 
-        List<ConsumerRecord<String, byte[]>> records = consume(bookingId, 2);
+        payments.close();
+        List<ConsumerRecord<String, byte[]>> records = consume(TOPIC, bookingId, 2);
 
         KafkaAvroDeserializer avro = new KafkaAvroDeserializer();
-        avro.configure(Map.of(AbstractKafkaSchemaSerDeConfig.SCHEMA_REGISTRY_URL_CONFIG, "mock://booking-e2e",
+        avro.configure(Map.of(AbstractKafkaSchemaSerDeConfig.SCHEMA_REGISTRY_URL_CONFIG, REGISTRY,
                 KafkaAvroDeserializerConfig.SPECIFIC_AVRO_READER_CONFIG, true), false);
         List<SpecificRecord> events = records.stream()
                 .map(r -> (SpecificRecord) avro.deserialize(TOPIC, r.value())).toList();
@@ -177,6 +186,12 @@ class OutboxDebeziumE2E {
         byte[] stored = jdbc.sql("SELECT payload FROM outbox WHERE id = :id")
                 .param("id", confirmed.getMetadata().getEventId()).query(byte[].class).single();
         assertThat(records.get(1).value()).isEqualTo(stored);
+
+        // commands travel the same way: the same connector routes ChargeCustomer to the payment commands topic
+        List<ConsumerRecord<String, byte[]>> commands = consume(FakePaymentService.COMMANDS, bookingId, 1);
+        assertThat(header(commands.getFirst(), "eventType")).isEqualTo("ChargeCustomer");
+        ChargeCustomer charge = (ChargeCustomer) avro.deserialize(FakePaymentService.COMMANDS, commands.getFirst().value());
+        assertThat(charge.getIdempotencyKey()).endsWith(":charge");
     }
 
     private void registerConnector() throws IOException {
@@ -199,14 +214,15 @@ class OutboxDebeziumE2E {
                 "unitCost", Map.of("amount", "100.00", "currency", "EUR"),
                 "unitSellPrice", Map.of("amount", "130.00", "currency", "EUR"),
                 "cancellationPolicy", Map.of("freeCancellationWorkingDays", 3, "penaltyPercentAfterDeadline", 50));
-        Map<String, Object> body = Map.of("tourId", TOUR, "customerId", "agency-42", "lines", List.of(line));
+        Map<String, Object> body = Map.of("tourId", TOUR, "customerId", "agency-42", "paymentMethodToken", "tok_visa",
+                "lines", List.of(line));
         HttpHeaders headers = new HttpHeaders();
         headers.set("Idempotency-Key", UUID.randomUUID().toString());
         return rest.exchange("/api/v1/bookings", HttpMethod.POST, new HttpEntity<>(body, headers), JsonNode.class)
                 .getBody().get("bookingId").asText();
     }
 
-    private static List<ConsumerRecord<String, byte[]>> consume(String key, int expected) {
+    private static List<ConsumerRecord<String, byte[]>> consume(String topic, String key, int expected) {
         Map<String, Object> config = Map.of(
                 ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, kafka.getBootstrapServers(),
                 ConsumerConfig.GROUP_ID_CONFIG, "e2e-" + UUID.randomUUID(),
@@ -215,7 +231,7 @@ class OutboxDebeziumE2E {
         List<ConsumerRecord<String, byte[]>> found = new ArrayList<>();
         try (KafkaConsumer<String, byte[]> consumer =
                      new KafkaConsumer<>(config, new StringDeserializer(), new ByteArrayDeserializer())) {
-            consumer.subscribe(List.of(TOPIC));   // auto-created by the broker on Debezium's first write
+            consumer.subscribe(List.of(topic));   // auto-created by the broker on Debezium's first write
             await().atMost(Duration.ofSeconds(60)).until(() -> {
                 consumer.poll(Duration.ofMillis(500)).forEach(r -> {
                     if (key.equals(r.key())) {

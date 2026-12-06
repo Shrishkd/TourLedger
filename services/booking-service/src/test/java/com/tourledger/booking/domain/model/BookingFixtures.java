@@ -52,7 +52,7 @@ final class BookingFixtures {
     }
 
     static Booking newBooking() {
-        return Booking.request(Ids.BookingId.newId(), TOUR, new Ids.CustomerId("agency-42"),
+        return Booking.request(Ids.BookingId.newId(), TOUR, new Ids.CustomerId("agency-42"), "tok_visa",
                 List.of(hotelParis(), coachParis(), guideBrussels()));
     }
 
