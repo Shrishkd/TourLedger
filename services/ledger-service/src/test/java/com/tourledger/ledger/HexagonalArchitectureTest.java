@@ -20,7 +20,8 @@ class HexagonalArchitectureTest {
             .should().dependOnClassesThat().resideInAnyPackage(
                     "org.springframework..", "jakarta.persistence..", "org.hibernate..",
                     "org.apache.kafka..", "org.apache.avro..", "com.fasterxml.jackson..",
-                    "com.tourledger.events..", "com.tourledger.commands..")
+                    "com.tourledger.events..", "com.tourledger.commands..",
+                    "io.micrometer..", "io.opentelemetry..", "com.tourledger.observability..")
             .because("the domain model must be testable and evolvable without any infrastructure");
 
     @ArchTest

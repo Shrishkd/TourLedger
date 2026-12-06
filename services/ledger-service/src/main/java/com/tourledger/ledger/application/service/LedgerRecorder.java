@@ -7,6 +7,9 @@ import com.tourledger.ledger.domain.model.JournalEntry;
 import com.tourledger.ledger.domain.model.LedgerRules;
 import com.tourledger.ledger.domain.model.LedgerRules.CancelledCost;
 import com.tourledger.ledger.domain.model.LedgerRules.SupplierCost;
+import com.tourledger.observability.AfterCommit;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -26,14 +29,33 @@ class LedgerRecorder implements RecordLedgerEventUseCase {
 
     private final JournalRepository journal;
     private final PayablesRepository payables;
+    private final MeterRegistry meters;
 
-    LedgerRecorder(JournalRepository journal, PayablesRepository payables) {
+    LedgerRecorder(JournalRepository journal, PayablesRepository payables, MeterRegistry meters) {
         this.journal = journal;
         this.payables = payables;
+        this.meters = meters;
     }
 
+    /**
+     * {@code tourledger.ledger.events{event, result}}: facts booked (RECORDED) or recognised as already booked
+     * (DUPLICATE), counted after commit (ADR-0019). Duplicates are normal (at-least-once delivery); a burst of them
+     * means a replay or a producer re-publishing.
+     */
     @Override
     public Outcome record(LedgerEvent event) {
+        Outcome outcome = book(event);
+        String eventName = event.getClass().getSimpleName();
+        AfterCommit.run(() -> Counter.builder("tourledger.ledger.events")
+                .description("Ledger facts booked or recognised as duplicates")
+                .tag("event", eventName)
+                .tag("result", outcome.name())
+                .register(meters)
+                .increment());
+        return outcome;
+    }
+
+    private Outcome book(LedgerEvent event) {
         LocalDate businessDate = LocalDate.ofInstant(event.occurredAt(), ZoneOffset.UTC);
         return switch (event) {
             case PaymentCaptured e -> append(LedgerRules.paymentCaptured(e.eventId(), e.paymentId(), e.bookingId(),

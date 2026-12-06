@@ -29,6 +29,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.autoconfigure.actuate.observability.AutoConfigureObservability;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.client.TestRestTemplate;
 import org.springframework.context.annotation.Import;
@@ -69,8 +70,10 @@ import static org.awaitility.Awaitility.await;
         "tourledger.kafka.replication-factor=1",
         "tourledger.ledger.retry.delay-ms=100",
         "tourledger.ledger.retry.max-delay-ms=500",
-        "tourledger.ledger.jobs.enabled=false"
+        "tourledger.ledger.jobs.enabled=false",
+        "management.otlp.tracing.export.enabled=false"
 })
+@AutoConfigureObservability
 @Import(TestcontainersConfiguration.class)
 class LedgerIT {
 
@@ -184,6 +187,13 @@ class LedgerIT {
         await().atMost(WAIT).until(() -> entryCount(booking) == 2);
         assertThat(sumForBooking(booking, "1000")).isZero();
         assertThat(sumForBooking(booking, "2100")).isZero();
+
+        // Phase 6 (ADR-0019): booked facts are counted, the money checks are exposed for alerting
+        await().atMost(WAIT).untilAsserted(() -> assertThat(rest.getForObject("/actuator/prometheus", String.class))
+                .containsPattern("tourledger_ledger_events_total\\{[^}]*event=\"PaymentRefunded\"[^}]*result=\"RECORDED\"")
+                .contains("tourledger_ledger_reconciliation_discrepancies", "tourledger_ledger_reconciliation_age_seconds",
+                        "tourledger_dead_letters_parked")
+                .containsPattern("spring_kafka_listener_seconds_count\\{"));
     }
 
     @Test
