@@ -10,6 +10,53 @@ spring:
       enabled: true
   lifecycle:
     timeout-per-shutdown-phase: 20s
+  datasource:
+    url: ${NOTIFICATION_DB_URL:jdbc:postgresql://localhost:5432/notification_db}
+    username: ${NOTIFICATION_DB_USER:notification}
+    password: ${NOTIFICATION_DB_PASSWORD:notification}
+    hikari:
+      maximum-pool-size: 10
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:19092,localhost:29092,localhost:39092}
+    consumer:
+      group-id: notification-service
+      auto-offset-reset: earliest           # a new consumer group starts from the oldest retained event
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.ByteArrayDeserializer   # decoded in the adapter
+      isolation-level: read-committed       # never see aborted transactional writes
+      properties:
+        max.poll.interval.ms: 300000
+    producer:                               # used to forward messages to retry / DLT topics
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.ByteArraySerializer
+      acks: all
+      properties:
+        enable.idempotence: true
+    listener:
+      concurrency: 3                        # 3 consumers per instance; partitions (12) cap total parallelism
+  mvc:
+    problemdetails:
+      enabled: true
+
+tourledger:
+  kafka:
+    partitions: 12                          # retry/DLT topics mirror the source topic's partition count
+    replication-factor: 3
+  notification:
+    schema-registry-url: ${SCHEMA_REGISTRY_URL:http://localhost:8081}
+    topics:
+      booking-events: tourledger.booking.events
+    retry:                                  # non-blocking retry topics: 1 s, 10 s, 60 s, then DLT
+      attempts: 4
+      delay-ms: 1000
+      multiplier: 10
+      max-delay-ms: 60000
+    max-send-attempts: 5
+    dispatch-interval: 1s
+
+springdoc:
+  swagger-ui:
+    path: /swagger-ui.html
 
 management:
   endpoints:
@@ -26,4 +73,4 @@ management:
 
 info:
   service:
-    description: Email/SMS notifications driven by Kafka events.
+    description: Customer notifications driven by booking events (idempotent consumer, retry topics, DLT + replay).
