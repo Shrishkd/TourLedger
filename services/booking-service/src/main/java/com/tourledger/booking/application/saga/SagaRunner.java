@@ -46,9 +46,13 @@ public class SagaRunner {
 
     private final boolean recoveryEnabled;
 
+    private final SagaTelemetry telemetry;
+
     public SagaRunner(BookingSagaOrchestrator orchestrator, SagaRepository sagas,
                       @Qualifier("sagaExecutor") ExecutorService executor, SagaSettings settings, Clock clock,
-                      @Value("${tourledger.saga.recovery.enabled:true}") boolean recoveryEnabled) {
+                      @Value("${tourledger.saga.recovery.enabled:true}") boolean recoveryEnabled,
+                      SagaTelemetry telemetry) {
+        this.telemetry = telemetry;
         this.orchestrator = orchestrator;
         this.sagas = sagas;
         this.executor = executor;
@@ -98,7 +102,7 @@ public class SagaRunner {
 
     private void runOnce(UUID sagaId) {
         try {
-            orchestrator.run(sagaId);
+            telemetry.run(sagaId, () -> orchestrator.run(sagaId));
         } catch (OptimisticLockingFailureException e) {
             log.info("saga {} was advanced by another runner, stepping back", sagaId);
         } catch (RuntimeException e) {

@@ -28,7 +28,8 @@ class JdbcSagaRepository implements SagaRepository {
             rs.getTimestamp("deadline_at").toInstant(),
             rs.getString("last_error"),
             rs.getString("compensation_reason"),
-            rs.getLong("version"));
+            rs.getLong("version"),
+            rs.getTimestamp("created_at").toInstant());
 
     private final JdbcClient jdbc;
 
@@ -40,8 +41,9 @@ class JdbcSagaRepository implements SagaRepository {
     public void insert(SagaInstance s) {
         jdbc.sql("""
                         INSERT INTO saga_instance (saga_id, booking_id, status, attempt, next_attempt_at, deadline_at,
-                                                   last_error, compensation_reason, version)
-                        VALUES (:sagaId, :bookingId, :status, :attempt, :next, :deadline, :lastError, :reason, :version)
+                                                   last_error, compensation_reason, version, created_at)
+                        VALUES (:sagaId, :bookingId, :status, :attempt, :next, :deadline, :lastError, :reason, :version,
+                                :createdAt)
                         """)
                 .param("sagaId", s.sagaId())
                 .param("bookingId", s.bookingId().value())
@@ -52,6 +54,7 @@ class JdbcSagaRepository implements SagaRepository {
                 .param("lastError", s.lastError())
                 .param("reason", s.compensationReason())
                 .param("version", s.version())
+                .param("createdAt", Timestamp.from(s.startedAt()))
                 .update();
     }
 

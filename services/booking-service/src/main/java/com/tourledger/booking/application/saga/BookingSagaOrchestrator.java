@@ -16,6 +16,7 @@ import com.tourledger.booking.domain.model.Ids.BookingId;
 import com.tourledger.booking.domain.model.Ids.LineId;
 import com.tourledger.booking.domain.model.LineStatus;
 import com.tourledger.booking.domain.model.PaymentState;
+import com.tourledger.observability.TracingExecutors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
@@ -88,10 +89,12 @@ public class BookingSagaOrchestrator {
     private final TransactionTemplate tx;
     private final SagaSettings settings;
     private final Clock clock;
+    private final SagaTelemetry telemetry;
 
     public BookingSagaOrchestrator(SagaRepository sagas, BookingRepository bookings, SupplierGateway suppliers,
                                    BookingEventPublisher events, PaymentCommandPublisher paymentCommands,
-                                   TransactionTemplate tx, SagaSettings settings, Clock clock) {
+                                   TransactionTemplate tx, SagaSettings settings, Clock clock,
+                                   SagaTelemetry telemetry) {
         this.sagas = sagas;
         this.bookings = bookings;
         this.suppliers = suppliers;
@@ -100,6 +103,7 @@ public class BookingSagaOrchestrator {
         this.tx = tx;
         this.settings = settings;
         this.clock = clock;
+        this.telemetry = telemetry;
     }
 
     /** Runs the saga until it finishes, parks (waiting for a retry) or needs a human. */
@@ -117,7 +121,7 @@ public class BookingSagaOrchestrator {
                 log.warn("saga {} exceeded its deadline, compensating", sagaId);
                 continue;
             }
-            boolean progressed = switch (saga.status()) {
+            boolean progressed = telemetry.step(saga, () -> switch (saga.status()) {
                 case STARTED -> begin(saga);
                 case RESERVING -> reserve(saga);
                 case CHARGING -> awaitPayment(saga);
@@ -125,7 +129,7 @@ public class BookingSagaOrchestrator {
                 case COMPENSATING -> compensate(saga);
                 case CANCELLING -> cancel(saga);
                 default -> false;
-            };
+            });
             if (!progressed) {
                 return;
             }
@@ -259,6 +263,7 @@ public class BookingSagaOrchestrator {
                 bookings.update(b);
                 saga.complete(now);
                 sagas.update(saga);
+                telemetry.finished(saga, SagaTelemetry.Outcome.COMPLETED);
                 events.bookingConfirmed(b, saga);
                 log.info("saga {} completed: booking {} CONFIRMED", saga.sagaId(), b.id());
                 return false;
@@ -300,6 +305,7 @@ public class BookingSagaOrchestrator {
             return inTx(() -> {
                 saga.parkForAttention("booking is " + booking.status() + " while compensating", clock.instant());
                 sagas.update(saga);
+                telemetry.finished(saga, SagaTelemetry.Outcome.NEEDS_ATTENTION);
                 return false;
             });
         }
@@ -337,6 +343,7 @@ public class BookingSagaOrchestrator {
                 bookings.update(b);
                 saga.compensated(now);
                 sagas.update(saga);
+                telemetry.finished(saga, SagaTelemetry.Outcome.COMPENSATED);
                 events.bookingFailed(b, saga);
                 log.info("saga {} compensated: booking {} FAILED ({})", saga.sagaId(), b.id(), saga.compensationReasonCode());
                 return false;
@@ -347,6 +354,7 @@ public class BookingSagaOrchestrator {
             if (saga.attempt() + 1 >= settings.compensationMaxAttempts()) {
                 saga.parkForAttention(error, now);
                 sagas.update(saga);
+                telemetry.finished(saga, SagaTelemetry.Outcome.NEEDS_ATTENTION);
                 log.error("saga {} NEEDS_ATTENTION after {} compensation attempts: {}", saga.sagaId(),
                         settings.compensationMaxAttempts(), error);
                 return false;
@@ -381,6 +389,7 @@ public class BookingSagaOrchestrator {
             return inTx(() -> {
                 saga.parkForAttention("booking is " + booking.status() + " while cancelling", clock.instant());
                 sagas.update(saga);
+                telemetry.finished(saga, SagaTelemetry.Outcome.NEEDS_ATTENTION);
                 return false;
             });
         }
@@ -415,6 +424,7 @@ public class BookingSagaOrchestrator {
                 bookings.update(b);
                 saga.cancelled(now);
                 sagas.update(saga);
+                telemetry.finished(saga, SagaTelemetry.Outcome.CANCELLED);
                 events.bookingCancelled(b, saga);
                 log.info("saga {}: booking {} CANCELLED, refunded {}", saga.sagaId(), b.id(),
                         b.cancellation().orElseThrow().customerRefund());
@@ -426,6 +436,7 @@ public class BookingSagaOrchestrator {
             if (saga.attempt() + 1 >= settings.compensationMaxAttempts()) {
                 saga.parkForAttention(error, now);
                 sagas.update(saga);
+                telemetry.finished(saga, SagaTelemetry.Outcome.NEEDS_ATTENTION);
                 log.error("saga {} NEEDS_ATTENTION after {} cancellation attempts: {}", saga.sagaId(),
                         settings.compensationMaxAttempts(), error);
                 return false;
@@ -445,7 +456,8 @@ public class BookingSagaOrchestrator {
 
     /**
      * Fans out one call per line on virtual threads. Any unexpected exception becomes an "unknown" outcome:
-     * when in doubt, the saga retries with the same key rather than assuming failure.
+     * when in doubt, the saga retries with the same key rather than assuming failure. The pool carries the step's
+     * trace context, so every supplier call is a child span of the step (ADR-0019).
      */
     private <T> Map<LineId, T> callInParallel(List<BookingLine> lines, Function<BookingLine, T> call,
                                               Function<String, T> unknown) {
@@ -453,7 +465,7 @@ public class BookingSagaOrchestrator {
         if (lines.isEmpty()) {
             return results;
         }
-        try (ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor()) {
+        try (ExecutorService pool = TracingExecutors.propagating(Executors.newVirtualThreadPerTaskExecutor())) {
             Map<LineId, Future<T>> futures = new LinkedHashMap<>();
             lines.forEach(line -> futures.put(line.id(), pool.submit(() -> call.apply(line))));
             futures.forEach((lineId, future) -> {

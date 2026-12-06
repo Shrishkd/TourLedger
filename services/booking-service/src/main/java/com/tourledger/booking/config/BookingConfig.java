@@ -3,6 +3,7 @@ package com.tourledger.booking.config;
 import com.tourledger.booking.adapter.out.calendar.CalendarProperties;
 import com.tourledger.booking.adapter.out.supplier.SupplierClientProperties;
 import com.tourledger.booking.application.saga.SagaSettings;
+import com.tourledger.observability.TracingExecutors;
 import io.swagger.v3.oas.models.OpenAPI;
 import io.swagger.v3.oas.models.info.Info;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
@@ -28,10 +29,11 @@ class BookingConfig {
     /**
      * Saga runs are I/O bound (DB + supplier HTTP): one virtual thread per run, no pool sizing to tune.
      * Back-pressure comes from the poll batch size and the Resilience4j bulkheads, not from this executor.
+     * Wrapped so a run stays in the trace of whatever kicked it: the booking request or the payment reply.
      */
     @Bean(destroyMethod = "shutdownNow")
     ExecutorService sagaExecutor() {
-        return Executors.newVirtualThreadPerTaskExecutor();
+        return TracingExecutors.propagating(Executors.newVirtualThreadPerTaskExecutor());
     }
 
     @Bean

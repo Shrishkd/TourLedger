@@ -32,9 +32,11 @@ public final class SagaInstance {
     private String lastError;
     private String compensationReason;
     private final long version;
+    private final Instant startedAt;
 
     public SagaInstance(UUID sagaId, BookingId bookingId, SagaStatus status, int attempt, Instant nextAttemptAt,
-                        Instant deadlineAt, String lastError, String compensationReason, long version) {
+                        Instant deadlineAt, String lastError, String compensationReason, long version,
+                        Instant startedAt) {
         this.sagaId = Objects.requireNonNull(sagaId);
         this.bookingId = Objects.requireNonNull(bookingId);
         this.status = Objects.requireNonNull(status);
@@ -44,12 +46,13 @@ public final class SagaInstance {
         this.lastError = lastError;
         this.compensationReason = compensationReason;
         this.version = version;
+        this.startedAt = Objects.requireNonNull(startedAt);
     }
 
     /** New saga, leased to the creator for {@code lease} so the poller does not race the immediate kick-off. */
     public static SagaInstance start(BookingId bookingId, Instant now, Duration lease, Duration timeout) {
         return new SagaInstance(UUID.randomUUID(), bookingId, SagaStatus.STARTED, 0, now.plus(lease),
-                now.plus(timeout), null, null, 0);
+                now.plus(timeout), null, null, 0, now);
     }
 
     /**
@@ -229,6 +232,11 @@ public final class SagaInstance {
 
     public String compensationReason() {
         return compensationReason;
+    }
+
+    /** When the booking was requested: start of the request-to-answer SLO clock (ADR-0019). */
+    public Instant startedAt() {
+        return startedAt;
     }
 
     public long version() {

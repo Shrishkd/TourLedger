@@ -37,6 +37,9 @@ spring:
     default-property-inclusion: non_null
 
 tourledger:
+  messaging:
+    processed-events:
+      retention: 30d          # dedupe markers outlive Kafka retention, retry topics and DLT replays (ADR-0013)
   supplier-client:
     base-url: ${SUPPLIER_BASE_URL:http://localhost:8102}
     connect-timeout: 1s
@@ -125,11 +128,19 @@ management:
   endpoints:
     web:
       exposure:
-        include: health,info,metrics,circuitbreakers,retries
+        include: health,info,metrics,prometheus,circuitbreakers,retries
   endpoint:
     health:
       probes:
         enabled: true           # /actuator/health/liveness and /readiness for Kubernetes
+  metrics:
+    distribution:
+      # Explicit buckets at the booking SLO boundaries (ADR-0019): "99% of bookings get a final answer within 60 s"
+      # is then an exact bucket ratio, not an interpolation.
+      slo:
+        tourledger.saga.duration: 5s,10s,30s,60s,120s,300s
+      maximum-expected-value:
+        tourledger.saga.duration: 10m
   health:
     circuitbreakers:
       enabled: true

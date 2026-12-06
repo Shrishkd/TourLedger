@@ -21,6 +21,7 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.autoconfigure.actuate.observability.AutoConfigureObservability;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.client.TestRestTemplate;
 import org.springframework.context.annotation.Import;
@@ -38,6 +39,7 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.stream.StreamSupport;
 
 import static com.github.tomakehurst.wiremock.client.WireMock.aResponse;
@@ -58,6 +60,9 @@ import static org.awaitility.Awaitility.await;
  * failure mode (5xx, timeouts, rejections, refused confirms) can be produced on demand, and payment-service faked by
  * {@link FakePaymentService} (captures, declines, refunds, duplicate replies, outages).
  *
+ * <p>Runs with real tracing and the Prometheus registry ({@code @AutoConfigureObservability}, Phase 6), only the
+ * OTLP export is off: every test also proves the instrumentation does not change behaviour.
+ *
  * <p>Every test waits until its saga reaches a terminal or parked state, so no saga of one test is still talking to
  * WireMock when the next test resets it. Request counts are filtered by the test's own saga id.
  */
@@ -72,8 +77,10 @@ import static org.awaitility.Awaitility.await;
         "tourledger.outbox.schema-registry-url=" + TestcontainersConfiguration.REGISTRY,
         "tourledger.kafka.partitions=1",
         "tourledger.kafka.replication-factor=1",
-        "tourledger.kafka.blocking-retry-max-elapsed=2s"
+        "tourledger.kafka.blocking-retry-max-elapsed=2s",
+        "management.otlp.tracing.export.enabled=false"
 })
+@AutoConfigureObservability
 @Import(TestcontainersConfiguration.class)
 class BookingSagaIT {
 
@@ -552,6 +559,57 @@ class BookingSagaIT {
     }
 
     // ------------------------------------------------------------------ helpers
+
+    // ------------------------------------------------------------------ Phase 6: observability (ADR-0019)
+
+    @Test
+    void oneTraceFollowsTheBookingThroughTheOutboxAndKafka() {
+        String traceId = java.util.HexFormat.of().formatHex(java.nio.ByteBuffer.allocate(16)
+                .putLong(ThreadLocalRandom.current().nextLong()).putLong(ThreadLocalRandom.current().nextLong()).array());
+        String clientSpan = "00f067aa0ba902b7";
+        HttpHeaders headers = new HttpHeaders();
+        headers.set("traceparent", "00-" + traceId + "-" + clientSpan + "-01");
+        headers.set("X-Correlation-Id", "it-trace-" + traceId.substring(0, 8));
+
+        ResponseEntity<JsonNode> created = rest.postForEntity("/api/v1/bookings",
+                new HttpEntity<>(bookingBody("HTL-" + UUID.randomUUID(), "tok_visa", 3), headers), JsonNode.class);
+        assertThat(created.getHeaders().getFirst("X-Correlation-Id")).isEqualTo("it-trace-" + traceId.substring(0, 8));
+        String bookingId = created.getBody().get("bookingId").asText();
+        awaitStatus(bookingId, "CONFIRMED");
+
+        // BookingRequested: request thread. ChargeCustomer: saga run on the saga executor (context handed over).
+        // BookingConfirmed: the run kicked by the payment reply, whose Kafka header carried the trace back in.
+        Map<String, String> traceparents = new java.util.HashMap<>();
+        jdbc.sql("SELECT event_type, traceparent FROM outbox WHERE aggregate_id = :id")
+                .param("id", bookingId)
+                .query((rs, i) -> traceparents.put(rs.getString(1), rs.getString(2)))
+                .list();
+        assertThat(traceparents).containsKeys("BookingRequested", "ChargeCustomer", "BookingConfirmed");
+        assertThat(traceparents.values()).allSatisfy(tp -> assertThat(tp)
+                .as("same trace, a span of ours (not the client's)")
+                .matches("00-" + traceId + "-[0-9a-f]{16}-01")
+                .doesNotContain(clientSpan));
+        assertThat(traceparents.get("ChargeCustomer")).isNotEqualTo(traceparents.get("BookingRequested"));
+    }
+
+    @Test
+    void exposesSagaMetricsForPrometheus() {
+        String bookingId = requestBooking(null, "HTL-" + UUID.randomUUID()).getBody().get("bookingId").asText();
+        awaitStatus(bookingId, "CONFIRMED");
+
+        await().atMost(Duration.ofSeconds(15)).pollInterval(Duration.ofMillis(500)).untilAsserted(() -> {
+            String scrape = rest.getForObject("/actuator/prometheus", String.class);
+            assertThat(scrape)
+                    .containsPattern("tourledger_saga_outcomes_total\\{[^}]*outcome=\"COMPLETED\"")
+                    .containsPattern("tourledger_saga_duration_seconds_bucket\\{[^}]*outcome=\"COMPLETED\"")
+                    .containsPattern("tourledger_saga_step_seconds_count\\{[^}]*step=\"RESERVING\"")
+                    .containsPattern("tourledger_sagas\\{[^}]*status=\"NEEDS_ATTENTION\"")
+                    .contains("tourledger_sagas_oldest_pending_age_seconds", "tourledger_sagas_overdue_seconds")
+                    .contains("tourledger_dead_letters_parked")
+                    .containsPattern("http_client_requests_seconds_bucket\\{[^}]*uri=\"/api/v1/holds/\\{holdKey}\"")
+                    .containsPattern("application=\"booking-service\"");
+        });
+    }
 
     private ResponseEntity<JsonNode> requestBooking(String idempotencyKey, String hotelProduct) {
         return requestBooking(idempotencyKey, hotelProduct, "tok_visa");

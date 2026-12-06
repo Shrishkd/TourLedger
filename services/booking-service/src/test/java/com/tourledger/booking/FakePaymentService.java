@@ -36,7 +36,9 @@ import java.util.concurrent.TimeUnit;
  *   <li>token {@code tok_decline_<code>} → PaymentFailed(CODE); any other token → PaymentCaptured;</li>
  *   <li>RefundPayment → PaymentRefunded;</li>
  *   <li>idempotent by command key: the same key always gets the same reply (same eventId);</li>
- *   <li>every reply is sent TWICE: Kafka is at-least-once, the saga must not care.</li>
+ *   <li>every reply is sent TWICE: Kafka is at-least-once, the saga must not care;</li>
+ *   <li>the command row's {@code traceparent} goes on the reply as a header, as Debezium + payment-service would
+ *       do (the real reply comes from a child span, but carries the same trace id).</li>
  * </ul>
  * {@link #setDown(boolean)} simulates payment-service being unavailable (commands pile up, no replies).
  */
@@ -81,10 +83,10 @@ final class FakePaymentService implements AutoCloseable {
             return;
         }
         try {
-            jdbc.sql("SELECT id, aggregate_id, payload FROM outbox WHERE topic = :topic ORDER BY created_at")
+            jdbc.sql("SELECT id, aggregate_id, payload, traceparent FROM outbox WHERE topic = :topic ORDER BY created_at")
                     .param("topic", COMMANDS)
                     .query((rs, i) -> new Row(rs.getObject("id", UUID.class), rs.getString("aggregate_id"),
-                            rs.getBytes("payload")))
+                            rs.getBytes("payload"), rs.getString("traceparent")))
                     .list()
                     .stream()
                     .filter(row -> handledRows.add(row.id()))
@@ -102,9 +104,17 @@ final class FakePaymentService implements AutoCloseable {
             default -> throw new IllegalStateException("unexpected command " + command);
         };
         byte[] bytes = serializer.serialize(EVENTS, reply);
-        producer.send(new ProducerRecord<>(EVENTS, row.bookingId(), bytes));
-        producer.send(new ProducerRecord<>(EVENTS, row.bookingId(), bytes));   // at-least-once: a duplicate
+        producer.send(reply(row, bytes));
+        producer.send(reply(row, bytes));   // at-least-once: a duplicate
         producer.flush();
+    }
+
+    private static ProducerRecord<String, byte[]> reply(Row row, byte[] bytes) {
+        ProducerRecord<String, byte[]> record = new ProducerRecord<>(EVENTS, row.bookingId(), bytes);
+        if (row.traceparent() != null) {
+            record.headers().add("traceparent", row.traceparent().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        }
+        return record;
     }
 
     private static SpecificRecord chargeReply(ChargeCustomer c) {
@@ -156,6 +166,6 @@ final class FakePaymentService implements AutoCloseable {
         producer.close();
     }
 
-    private record Row(UUID id, String bookingId, byte[] payload) {
+    private record Row(UUID id, String bookingId, byte[] payload, String traceparent) {
     }
 }
