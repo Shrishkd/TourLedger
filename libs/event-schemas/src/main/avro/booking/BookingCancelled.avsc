@@ -1,0 +1,14 @@
+{
+  "type": "record",
+  "name": "BookingCancelled",
+  "namespace": "com.tourledger.events.booking",
+  "doc": "A previously CONFIRMED booking was cancelled by the customer/agent. Penalties follow each supplier's working-day cancellation deadline.",
+  "fields": [
+    { "name": "metadata", "type": "com.tourledger.events.common.EventMetadata" },
+    { "name": "bookingId", "type": { "type": "string", "logicalType": "uuid" } },
+    { "name": "customerId", "type": "string" },
+    { "name": "reason", "type": "string" },
+    { "name": "supplierPenalty", "type": "com.tourledger.events.common.Money", "doc": "Sum of supplier penalties the agency still owes (deadline missed)." },
+    { "name": "customerRefund", "type": "com.tourledger.events.common.Money", "doc": "Amount to be refunded to the customer." }
+  ]
+}
