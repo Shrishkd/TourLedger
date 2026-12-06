@@ -272,22 +272,66 @@ class BookingTest {
         }
 
         @Test
-        void cancelledOnlyAfterEverySupplierLineIsReleased() {
+        void cancellationRefundsThenReleasesEveryLineBeforeCancelled() {
             Booking booking = confirmedBooking();
+            CancellationQuote quote = booking.quoteCancellation(LocalDate.of(2027, 4, 28), CALENDARS);
 
-            booking.requestCancellation();
+            booking.requestCancellation("change of plans", quote);
             assertThat(booking.status()).isEqualTo(BookingStatus.CANCELLING);
+            assertThat(booking.cancellation()).get().extracting(com.tourledger.booking.domain.model.Cancellation::customerRefund)
+                    .isEqualTo(Money.of("2900.00", "EUR"));
+            assertThat(booking.cancellationRefundDue()).isTrue();
             assertThatThrownBy(booking::completeCancellation).isInstanceOf(DomainRuleViolation.class);
 
             booking.lines().forEach(l -> booking.markLineReleased(l.id()));
+            assertThatThrownBy(booking::completeCancellation)        // released, but the money is not back yet
+                    .isInstanceOf(DomainRuleViolation.class).hasMessageContaining("payment is CAPTURED");
+
+            booking.requestRefund();
+            assertThat(booking.cancellationRefundDue()).isFalse();
+            booking.paymentRefunded();
             booking.completeCancellation();
             assertThat(booking.status()).isEqualTo(BookingStatus.CANCELLED);
         }
 
         @Test
+        void cancellationWithZeroRefundKeepsThePaymentCaptured() {
+            Booking booking = confirmedBooking();
+            Money eur0 = Money.zero("EUR");
+            CancellationQuote allPenalty = new CancellationQuote(LocalDate.of(2027, 5, 3),
+                    booking.lines().stream().map(l -> new CancellationQuote.LinePenalty(l.id(), LocalDate.of(2027, 4, 1),
+                            l.cost())).toList(), booking.totalCost(), eur0);
+
+            booking.requestCancellation("no show", allPenalty);
+            assertThat(booking.cancellationRefundDue()).isFalse();
+            booking.lines().forEach(l -> booking.markLineReleased(l.id()));
+            booking.completeCancellation();
+
+            assertThat(booking.status()).isEqualTo(BookingStatus.CANCELLED);
+            assertThat(booking.payment()).isEqualTo(PaymentState.CAPTURED);
+        }
+
+        @Test
+        void quoteMustCoverEveryLineAndNeverRefundMoreThanPaid() {
+            Booking booking = confirmedBooking();
+            CancellationQuote quote = booking.quoteCancellation(LocalDate.of(2027, 4, 1), CALENDARS);
+            CancellationQuote partial = new CancellationQuote(quote.cancellationDate(), quote.lines().subList(0, 1),
+                    quote.supplierPenalty(), quote.customerRefund());
+            CancellationQuote tooGenerous = new CancellationQuote(quote.cancellationDate(), quote.lines(),
+                    quote.supplierPenalty(), Money.of("5000.00", "EUR"));
+
+            assertThatThrownBy(() -> booking.requestCancellation("x", partial)).isInstanceOf(DomainRuleViolation.class);
+            assertThatThrownBy(() -> booking.requestCancellation("x", tooGenerous)).isInstanceOf(DomainRuleViolation.class);
+            assertThatThrownBy(() -> booking.requestCancellation(" ", quote)).isInstanceOf(DomainRuleViolation.class);
+            assertThat(booking.status()).isEqualTo(BookingStatus.CONFIRMED);
+        }
+
+        @Test
         void pendingBookingCannotBeCancelledItFailsInstead() {
-            assertThatThrownBy(() -> newBooking().requestCancellation())
-                    .isInstanceOf(IllegalStateTransitionException.class);
+            Booking booking = newBooking();
+            CancellationQuote quote = booking.quoteCancellation(LocalDate.of(2027, 4, 1), CALENDARS);
+            assertThatThrownBy(() -> booking.requestCancellation("x", quote))
+                    .isInstanceOf(DomainRuleViolation.class);
         }
 
         private Booking confirmedBooking() {

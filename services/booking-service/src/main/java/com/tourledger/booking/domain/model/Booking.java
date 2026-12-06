@@ -50,6 +50,7 @@ public final class Booking {
     private PaymentState payment;
     private UUID paymentId;
     private String paymentDeclineCode;
+    private Cancellation cancellation;
     private final long version;
 
     private Booking(BookingId id, TourId tourId, CustomerId customerId, String paymentMethodToken,
@@ -108,13 +109,15 @@ public final class Booking {
      */
     public static Booking rehydrate(BookingId id, TourId tourId, CustomerId customerId, BookingStatus status,
                                     String failureReason, String paymentMethodToken, PaymentState payment,
-                                    UUID paymentId, String paymentDeclineCode, long version, List<BookingLine> lines) {
+                                    UUID paymentId, String paymentDeclineCode, Cancellation cancellation,
+                                    long version, List<BookingLine> lines) {
         Booking booking = new Booking(id, tourId, customerId, paymentMethodToken, new ArrayList<>(lines), version);
         booking.status = status;
         booking.failureReason = failureReason;
         booking.payment = payment;
         booking.paymentId = paymentId;
         booking.paymentDeclineCode = paymentDeclineCode;
+        booking.cancellation = cancellation;
         return booking;
     }
 
@@ -224,13 +227,44 @@ public final class Booking {
 
     // ---------------------------------------------------------------- customer cancellation
 
-    public void requestCancellation() {
+    /**
+     * The customer cancels a CONFIRMED booking. The quote is fixed now (penalties depend on the day) and kept with
+     * the booking; the saga then refunds {@code quote.customerRefund()} and releases every supplier line.
+     */
+    public void requestCancellation(String reason, CancellationQuote quote) {
+        requireStatus(BookingStatus.CONFIRMED);
+        Objects.requireNonNull(quote, "quote");
+        if (quote.lines().size() != lines.size()
+                || !lines.stream().allMatch(l -> quote.lines().stream().anyMatch(p -> p.lineId().equals(l.id())))) {
+            throw new DomainRuleViolation("cancellation quote does not cover the lines of booking " + id);
+        }
+        if (quote.customerRefund().compareTo(totalSellPrice()) > 0) {
+            throw new DomainRuleViolation("cannot refund more than booking %s was paid".formatted(id));
+        }
+        Cancellation requested = new Cancellation(reason, quote);
         transitionTo(BookingStatus.CANCELLING);
+        this.cancellation = requested;
     }
 
+    /** True while the cancellation still owes the customer a refund the saga has not requested yet. */
+    public boolean cancellationRefundDue() {
+        return status == BookingStatus.CANCELLING && cancellation.customerRefund().isPositive()
+                && payment == PaymentState.CAPTURED;
+    }
+
+    /**
+     * Every line released and the refund (if any) done. A cancellation with a zero refund keeps the payment
+     * CAPTURED: the whole amount went to supplier penalties.
+     */
     public void completeCancellation() {
         if (!linesRequiringCompensation().isEmpty()) {
             throw new DomainRuleViolation("booking %s cannot be cancelled yet: supplier lines still active".formatted(id));
+        }
+        requireStatus(BookingStatus.CANCELLING);
+        PaymentState settled = cancellation.customerRefund().isPositive() ? PaymentState.REFUNDED : PaymentState.CAPTURED;
+        if (payment != settled) {
+            throw new DomainRuleViolation("booking %s cannot be cancelled yet: payment is %s, expected %s"
+                    .formatted(id, payment, settled));
         }
         transitionTo(BookingStatus.CANCELLED);
     }
@@ -322,6 +356,10 @@ public final class Booking {
 
     public Optional<String> paymentDeclineCode() {
         return Optional.ofNullable(paymentDeclineCode);
+    }
+
+    public Optional<Cancellation> cancellation() {
+        return Optional.ofNullable(cancellation);
     }
 
     public long version() {
