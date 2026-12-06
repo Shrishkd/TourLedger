@@ -57,9 +57,12 @@ public final class Payment {
         this.version = version;
     }
 
-    /** A new charge, not yet sent to the PSP. Due immediately. */
+    /**
+     * A new charge, not yet sent to the PSP. {@code dueAt}: when the recovery poller may pick it up; the after-commit
+     * kick normally processes it before that.
+     */
     public static Payment request(UUID id, String idempotencyKey, UUID bookingId, String customerId, Money amount,
-                                  String paymentMethodToken, String correlationId, String causationId, Instant now) {
+                                  String paymentMethodToken, String correlationId, String causationId, Instant dueAt) {
         if (!amount.isPositive()) {
             throw new PaymentRuleViolation("a charge must be positive, got " + amount);
         }
@@ -68,7 +71,7 @@ public final class Payment {
         }
         return new Payment(id, idempotencyKey, fingerprint(bookingId, customerId, amount, paymentMethodToken),
                 bookingId, customerId, amount, paymentMethodToken, correlationId, causationId, PaymentStatus.PENDING,
-                null, null, 0, now, null, null, null, 0);
+                null, null, 0, dueAt, null, null, null, 0);
     }
 
     public static Payment rehydrate(UUID id, String idempotencyKey, String fingerprint, UUID bookingId, String customerId,

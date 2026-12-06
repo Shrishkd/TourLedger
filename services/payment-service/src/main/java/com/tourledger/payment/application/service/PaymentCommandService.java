@@ -31,9 +31,11 @@ class PaymentCommandService implements HandlePaymentCommandUseCase {
     private final RefundRepository refunds;
     private final ApplicationEventPublisher events;
     private final Clock clock;
+    private final ProcessingSettings settings;
 
     PaymentCommandService(PaymentRepository payments, RefundRepository refunds, ApplicationEventPublisher events,
-                          Clock clock) {
+                          Clock clock, ProcessingSettings settings) {
+        this.settings = settings;
         this.payments = payments;
         this.refunds = refunds;
         this.events = events;
@@ -58,7 +60,8 @@ class PaymentCommandService implements HandlePaymentCommandUseCase {
             throw secondCharge(c);
         }
         Payment payment = Payment.request(UUID.randomUUID(), c.idempotencyKey(), c.bookingId(), c.customerId(),
-                c.amount(), c.paymentMethodToken(), c.correlationId(), c.commandId().toString(), clock.instant());
+                c.amount(), c.paymentMethodToken(), c.correlationId(), c.commandId().toString(),
+                clock.instant().plus(settings.kickGrace()));
         try {
             payments.insert(payment);
         } catch (DuplicateKeyException e) {
@@ -86,7 +89,8 @@ class PaymentCommandService implements HandlePaymentCommandUseCase {
             throw new PaymentRuleViolation("payment " + payment.id() + " does not belong to booking " + r.bookingId());
         }
         var refund = com.tourledger.payment.domain.model.Refund.request(UUID.randomUUID(), r.idempotencyKey(), payment,
-                r.amount(), r.reason(), r.correlationId(), r.commandId().toString(), clock.instant());
+                r.amount(), r.reason(), r.correlationId(), r.commandId().toString(),
+                clock.instant().plus(settings.kickGrace()));
         refunds.insert(refund);
         events.publishEvent(new PspWorkAccepted(PspWorkAccepted.Kind.REFUND, refund.id()));
         return Outcome.ACCEPTED;

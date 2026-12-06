@@ -43,6 +43,7 @@ tourledger:
       initial-backoff: 1s       # unknown outcome: look up after 1 s, 2 s, 4 s ... up to max-backoff, forever
       max-backoff: 1m
       poll-batch: 50
+      kick-grace: 5s            # new work is the after-commit kick's; the poller takes over only if the kick is lost
     recovery:
       enabled: true
       interval: 1s
@@ -70,7 +71,7 @@ management:
   endpoints:
     web:
       exposure:
-        include: health,info,metrics
+        include: health,info,metrics,prometheus
   endpoint:
     health:
       probes:

@@ -48,12 +48,15 @@ public final class Refund {
         this.version = version;
     }
 
-    /** A refund of (part of) {@code payment}; the payment checks the amount and its own status. */
+    /**
+     * A refund of (part of) {@code payment}; the payment checks the amount and its own status. {@code dueAt}: when
+     * the recovery poller may pick it up.
+     */
     public static Refund request(UUID id, String idempotencyKey, Payment payment, Money amount, String reason,
-                                 String correlationId, String causationId, Instant now) {
+                                 String correlationId, String causationId, Instant dueAt) {
         payment.checkRefundable(amount);
         return new Refund(id, idempotencyKey, fingerprint(payment.id(), amount, reason), payment.id(),
-                payment.bookingId(), amount, reason, correlationId, causationId, RefundStatus.PENDING, null, 0, now,
+                payment.bookingId(), amount, reason, correlationId, causationId, RefundStatus.PENDING, null, 0, dueAt,
                 null, null, 0);
     }
 

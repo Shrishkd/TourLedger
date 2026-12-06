@@ -49,10 +49,12 @@ class PaymentProcessor implements ProcessPaymentsUseCase {
     private final ProcessingSettings settings;
     private final TransactionTemplate tx;
     private final Clock clock;
+    private final PaymentTelemetry telemetry;
 
     PaymentProcessor(PaymentRepository payments, RefundRepository refunds, PaymentProvider psp,
                      PaymentEventPublisher events, ProcessingSettings settings, PlatformTransactionManager txManager,
-                     Clock clock) {
+                     Clock clock, PaymentTelemetry telemetry) {
+        this.telemetry = telemetry;
         this.payments = payments;
         this.refunds = refunds;
         this.psp = psp;
@@ -95,14 +97,18 @@ class PaymentProcessor implements ProcessPaymentsUseCase {
 
     private ChargeResult askOrCharge(Payment p) {
         if (p.attempts() > 1) {
-            Optional<ChargeResult> known = psp.findCharge(p.idempotencyKey());
+            Optional<ChargeResult> known = telemetry.pspCall("find_charge", p.idempotencyKey(),
+                    () -> psp.findCharge(p.idempotencyKey()),
+                    r -> r.map(PaymentTelemetry::outcomeOf).orElse("not_found"));
             if (known.isPresent()) {
                 log.info("payment {}: PSP already had key {}, recovered result {}", p.id(), p.idempotencyKey(),
                         known.get());
                 return known.get();
             }
         }
-        return psp.charge(new ChargeInstruction(p.idempotencyKey(), p.amount(), p.paymentMethodToken()));
+        return telemetry.pspCall("charge", p.idempotencyKey(),
+                () -> psp.charge(new ChargeInstruction(p.idempotencyKey(), p.amount(), p.paymentMethodToken())),
+                PaymentTelemetry::outcomeOf);
     }
 
     @Override
@@ -134,14 +140,17 @@ class PaymentProcessor implements ProcessPaymentsUseCase {
 
     private RefundResult askOrRefund(Refund r) {
         if (r.attempts() > 1) {
-            Optional<RefundResult> known = psp.findRefund(r.idempotencyKey());
+            Optional<RefundResult> known = telemetry.pspCall("find_refund", r.idempotencyKey(),
+                    () -> psp.findRefund(r.idempotencyKey()), found -> found.isPresent() ? "refunded" : "not_found");
             if (known.isPresent()) {
                 return known.get();
             }
         }
         String chargeReference = payments.findById(r.paymentId()).flatMap(Payment::pspReference)
                 .orElseThrow(() -> new IllegalStateException("refund " + r.id() + " of an uncaptured payment"));
-        return psp.refund(new RefundInstruction(r.idempotencyKey(), chargeReference, r.amount()));
+        return telemetry.pspCall("refund", r.idempotencyKey(),
+                () -> psp.refund(new RefundInstruction(r.idempotencyKey(), chargeReference, r.amount())),
+                result -> "refunded");
     }
 
     @Override

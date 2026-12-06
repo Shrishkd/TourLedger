@@ -24,6 +24,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.autoconfigure.actuate.observability.AutoConfigureObservability;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.client.TestRestTemplate;
 import org.springframework.context.annotation.Import;
@@ -57,8 +58,10 @@ import static org.awaitility.Awaitility.await;
         "tourledger.payment.processing.max-backoff=500ms",
         "tourledger.payment.processing.lease=5s",
         "tourledger.payment.recovery.interval=200ms",
-        "tourledger.payment.psp-simulator.latency=0ms"
+        "tourledger.payment.psp-simulator.latency=0ms",
+        "management.otlp.tracing.export.enabled=false"
 })
+@AutoConfigureObservability
 @Import(TestcontainersConfiguration.class)
 class PaymentCommandsIT {
 
@@ -291,6 +294,33 @@ class PaymentCommandsIT {
 
     private static Money eur(long minor) {
         return Money.newBuilder().setAmountMinor(minor).setCurrency("EUR").build();
+    }
+
+    // ------------------------------------------------------------------ Phase 6: observability (ADR-0019)
+
+    @Test
+    void theReplyContinuesTheTraceOfTheCommand() {
+        String traceId = UUID.randomUUID().toString().replace("-", "");
+        UUID booking = UUID.randomUUID();
+        String key = UUID.randomUUID() + ":charge";
+        ProducerRecord<String, byte[]> command = new ProducerRecord<>(COMMANDS, booking.toString(),
+                serializer.serialize(COMMANDS, charge(key, booking, 12_300, "tok_visa")));
+        // what Debezium puts on the record from booking's outbox row
+        command.headers().add("traceparent", ("00-" + traceId + "-b7ad6b7169203331-01").getBytes(StandardCharsets.UTF_8));
+        producer.send(command);
+        producer.flush();
+
+        awaitPayment(key, "CAPTURED");
+        // listener span → after-commit kick (Boot's executor, context handed over) → PSP call → outbox row
+        String traceparent = jdbc.sql("SELECT traceparent FROM outbox WHERE aggregate_id = :id")
+                .param("id", booking.toString()).query(String.class).single();
+        assertThat(traceparent).matches("00-" + traceId + "-[0-9a-f]{16}-01").doesNotContain("b7ad6b7169203331");
+
+        await().atMost(WAIT).untilAsserted(() -> assertThat(rest.getForObject("/actuator/prometheus", String.class))
+                .containsPattern("tourledger_psp_calls_seconds_count\\{[^}]*operation=\"charge\"[^}]*outcome=\"captured\"")
+                .containsPattern("tourledger_payments_pending\\{[^}]*kind=\"refund\"")
+                .contains("tourledger_payments_pending_oldest_age_seconds", "tourledger_dead_letters_parked")
+                .containsPattern("spring_kafka_listener_seconds_count\\{"));
     }
 
     private void send(UUID booking, SpecificRecord command) {

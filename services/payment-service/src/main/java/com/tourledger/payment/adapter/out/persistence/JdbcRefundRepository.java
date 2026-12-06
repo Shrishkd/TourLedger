@@ -113,7 +113,7 @@ class JdbcRefundRepository implements RefundRepository {
                         UPDATE refund
                            SET attempts = attempts + 1, next_attempt_at = :leaseUntil, version = version + 1,
                                updated_at = now()
-                         WHERE id = :id AND status = 'PENDING' AND next_attempt_at <= :now
+                         WHERE id = :id AND status = 'PENDING' AND (next_attempt_at <= :now OR attempts = 0)
                         RETURNING *
                         """)
                 .param("id", id)
