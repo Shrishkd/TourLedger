@@ -1,10 +1,12 @@
 package com.tourledger.messaging;
 
 import com.tourledger.messaging.deadletter.DeadLetterController;
+import com.tourledger.messaging.deadletter.DeadLetterMetrics;
 import com.tourledger.messaging.deadletter.DeadLetterRecorder;
 import com.tourledger.messaging.deadletter.DeadLetterReplayer;
 import com.tourledger.messaging.deadletter.DeadLetterStore;
 import com.tourledger.messaging.idempotency.ProcessedEvents;
+import com.tourledger.messaging.idempotency.ProcessedEventsRetentionJob;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.common.serialization.ByteArraySerializer;
 import org.apache.kafka.common.serialization.StringSerializer;
@@ -12,17 +14,20 @@ import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.autoconfigure.jdbc.JdbcClientAutoConfiguration;
 import org.springframework.boot.autoconfigure.kafka.KafkaAutoConfiguration;
 import org.springframework.boot.autoconfigure.kafka.KafkaConnectionDetails;
 import org.springframework.boot.autoconfigure.kafka.KafkaProperties;
 import org.springframework.boot.ssl.SslBundles;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.kafka.core.DefaultKafkaProducerFactory;
 import org.springframework.kafka.core.KafkaTemplate;
 
 import java.time.Clock;
+import java.time.Duration;
 import java.util.Map;
 
 /**
@@ -41,6 +46,15 @@ public class MessagingAutoConfiguration {
 
     @Bean
     @ConditionalOnMissingBean
+    @ConditionalOnProperty(name = "tourledger.messaging.processed-events.retention")
+    ProcessedEventsRetentionJob processedEventsRetentionJob(ProcessedEvents processedEvents,
+                                                            @Value("${tourledger.messaging.processed-events.retention}") Duration retention,
+                                                            ObjectProvider<Clock> clock) {
+        return new ProcessedEventsRetentionJob(processedEvents, retention, clock.getIfAvailable(Clock::systemUTC));
+    }
+
+    @Bean
+    @ConditionalOnMissingBean
     DeadLetterStore deadLetterStore(JdbcClient jdbc) {
         return new DeadLetterStore(jdbc);
     }
@@ -55,7 +69,8 @@ public class MessagingAutoConfiguration {
      * Its own producer (String keys, raw byte values) so replay never depends on how the service configured its
      * main KafkaTemplate. acks=all + idempotence: a replayed message is durable once replay returns.
      * Bootstrap servers come from {@link KafkaConnectionDetails}, like Boot's own factories, so Testcontainers'
-     * {@code @ServiceConnection} and cloud bindings override the configured value here too.
+     * {@code @ServiceConnection} and cloud bindings override the configured value here too. Observed, like Boot's
+     * own template.
      */
     @Bean
     KafkaTemplate<String, byte[]> deadLetterReplayTemplate(KafkaProperties properties, ObjectProvider<SslBundles> ssl,
@@ -68,7 +83,11 @@ public class MessagingAutoConfiguration {
         config.put(ProducerConfig.ACKS_CONFIG, "all");
         config.put(ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG, true);
         config.remove(ProducerConfig.TRANSACTIONAL_ID_CONFIG);
-        return new KafkaTemplate<>(new DefaultKafkaProducerFactory<>(config));
+        KafkaTemplate<String, byte[]> template = new KafkaTemplate<>(new DefaultKafkaProducerFactory<>(config));
+        // Like Boot's template (ADR-0019): a replay or DLT publish is a span in the failing message's trace, and the
+        // metric has the same name and tags as every other template's (Prometheus refuses mixed tag sets).
+        template.setObservationEnabled(true);
+        return template;
     }
 
     @Bean
@@ -76,6 +95,12 @@ public class MessagingAutoConfiguration {
     DeadLetterReplayer deadLetterReplayer(DeadLetterStore store, ObjectProvider<Clock> clock,
                                           KafkaTemplate<String, byte[]> deadLetterReplayTemplate) {
         return new DeadLetterReplayer(store, deadLetterReplayTemplate, clock.getIfAvailable(Clock::systemUTC));
+    }
+
+    @Bean
+    @ConditionalOnMissingBean
+    DeadLetterMetrics deadLetterMetrics(DeadLetterStore store) {
+        return new DeadLetterMetrics(store);
     }
 
     @Bean

@@ -1,6 +1,8 @@
 package com.tourledger.messaging.outbox;
 
 import io.confluent.kafka.serializers.KafkaAvroSerializer;
+import io.micrometer.tracing.Tracer;
+import io.micrometer.tracing.propagation.Propagator;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
@@ -28,8 +30,14 @@ public class OutboxAutoConfiguration {
 
     @Bean
     @ConditionalOnMissingBean
-    OutboxWriter outboxWriter(JdbcClient jdbc, AvroPayloadSerializer serializer) {
-        return new OutboxWriter(jdbc, serializer);
+    TraceContextCapture outboxTraceContextCapture(ObjectProvider<Tracer> tracer, ObjectProvider<Propagator> propagator) {
+        return new MicrometerTraceContextCapture(tracer, propagator);
+    }
+
+    @Bean
+    @ConditionalOnMissingBean
+    OutboxWriter outboxWriter(JdbcClient jdbc, AvroPayloadSerializer serializer, TraceContextCapture trace) {
+        return new OutboxWriter(jdbc, serializer, trace);
     }
 
     @Bean

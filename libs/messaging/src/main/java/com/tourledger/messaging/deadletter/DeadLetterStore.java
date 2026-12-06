@@ -86,6 +86,11 @@ public class DeadLetterStore {
                 .update() == 1;
     }
 
+    /** Messages waiting for an operator: the number behind the "parked dead letters" alert. */
+    public long countParked() {
+        return jdbc.sql("SELECT count(*) FROM dead_letter WHERE status = 'PARKED'").query(Long.class).single();
+    }
+
     public Optional<DeadLetter> find(UUID id) {
         return jdbc.sql("SELECT * FROM dead_letter WHERE id = :id").param("id", id).query(MAPPER).optional();
     }

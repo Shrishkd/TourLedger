@@ -25,6 +25,11 @@
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-autoconfigure</artifactId>
         </dependency>
+        <!-- Every service that talks Kafka is observable: the outbox carries the trace (ADR-0019) -->
+        <dependency>
+            <groupId>com.tourledger</groupId>
+            <artifactId>observability</artifactId>
+        </dependency>
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-jdbc</artifactId>
