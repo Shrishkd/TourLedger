@@ -96,7 +96,8 @@ classDiagram
         +markLineReleased(LineId)
         +confirm()
         +fail(reason)
-        +requestCancellation()
+        +requestCancellation(reason, quote)
+        +cancellationRefundDue() bool
         +completeCancellation()
         +quoteCancellation(date, calendars) CancellationQuote
     }
@@ -170,7 +171,10 @@ is what stops phantom bookings: inventory held at a supplier that we have forgot
    **Invariants 3 and 4 together are guarantee G1, "no partial bookings".**
 5. Forward transitions (hold, confirm) only while the booking is `PENDING`; releases only while `PENDING` (failing)
    or `CANCELLING`.
-6. `completeCancellation()` only after every line is released.
+6. `requestCancellation(reason, quote)` only from `CONFIRMED`, with a quote that covers every line and never refunds
+   more than the sell price. The quote is stored with the booking (Phase 5).
+   `completeCancellation()` only after every line is released **and** the money is settled: payment `REFUNDED`, or
+   still `CAPTURED` when the refund is 0. The same rule is a DB `CHECK` (`booking_cancelled_is_settled`).
 7. Line and booking state machines reject illegal transitions (`IllegalStateTransitionException`).
 8. Optimistic concurrency: `version` is incremented on every persisted change (`UPDATE ... WHERE version = ?` in the JDBC adapter, ADR-0010).
 
@@ -196,6 +200,11 @@ example France also has a closure on Thu 29 Apr, and 6 May is Ascension Day in b
 
 The booking's free-cancellation deadline is the **earliest** line deadline (27 Apr). Penalties are passed through at
 cost, so the customer refund is `sell price − supplier penalties` = €3,900 − €1,000 = **€2,900**.
+
+**Phase 5: cancelling for real.** `POST /api/v1/bookings/{id}/cancellation` fixes this quote for the UTC date of the
+request, stores it, and the saga refunds `customerRefund` (partial refund, key `<sagaId>:cancel-refund`) and releases
+every line (ADR-0018). `BookingCancelled` carries each line's cost and penalty, so the ledger can reverse exactly
+what is no longer owed.
 
 Weekends are configurable per country (Fri–Sat in Israel, for example), so the calendar is
 `WorkingDayCalendar.of(weekendDays, holidays)`, not a hard-coded Saturday/Sunday.
@@ -265,6 +274,7 @@ See [ADR-0015](adr/0015-double-entry-ledger.md).
 | `PaymentCaptured:<paymentId>` (amount A) | 1000 Cash A | 2100 Customer deposits A |
 | `BookingConfirmed:<bookingId>` (sell S, cost C per supplier) | 2100 Customer deposits S · 5000 Cost of sales C | 4000 Revenue S · 2000 Payables[supplier] C |
 | `PaymentRefunded:<refundId>` (R) | 2100 Customer deposits R | 1000 Cash R |
+| `BookingCancelled:<bookingId>` (refund R; per supplier cost C, penalty P) | 4000 Revenue R · 2000 Payables[supplier] (C − P) | 2100 Customer deposits R · 5000 Cost of sales (C − P) |
 | `SupplierPayout:<payoutId>` (P) | 2000 Payables[supplier] P | 1000 Cash P |
 
 Invariants, enforced by `JournalEntry` **and** by database triggers:
@@ -279,8 +289,15 @@ the fact's `occurredAt`.
 *Simplification:* revenue is recognised at confirmation. A production system recognises tour revenue at departure
 date (deferred revenue). Called out here so it can be explained rather than discovered.
 
+Worked example (Phase 5): sold €1,000, hotel cost €400 with a €100 penalty, coach cost €200 cancelled in time.
+Capture +1000 cash; confirmation; cancellation reverses €900 revenue and €300 + €200 payables; refund −900 cash.
+Result for the booking: cash €100, revenue €100, cost €100, deposits 0, hotel still owed €100 (its penalty).
+
 ### Payouts
-A payout run pays everything owed per supplier and currency (one transaction, advisory lock). Its **value date is
+Supplier obligations are **signed rows**: `BOOKING` (positive, from the confirmation) and, from Phase 5,
+`CANCELLATION` (negative, from a cancellation). Nothing is updated. A payout run pays the **net** per supplier and
+currency (one transaction, advisory lock); a net ≤ 0 is not paid and is set off against the supplier's next bookings,
+which covers "cancelled after we already paid". Its **value date is
 the next working day in the supplier's country** (`WorkingDayCalendar.nextWorkingDayOnOrAfter`, holidays from
 `tourledger.calendars`), the same shared-kernel calendar as cancellation deadlines. The country comes from
 `BookingLine.supplierCountry`.

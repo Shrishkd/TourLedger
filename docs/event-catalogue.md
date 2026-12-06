@@ -61,9 +61,9 @@ detected and refunded). Ordering-critical consumers (the saga reply listener) us
 | `BookingRequested` | event | booking.events | booking | notification | Saga started for a booking request |
 | `BookingConfirmed` | event | booking.events | booking | ledger, notification | All lines confirmed and paid |
 | `BookingFailed` | event | booking.events | booking | notification | Saga aborted; **published only after all compensation finished** |
-| `BookingCancelled` | event | booking.events | booking | ledger, notification | Confirmed booking cancelled; penalties per working-day deadlines |
+| `BookingCancelled` | event | booking.events | booking | ledger, notification | Confirmed booking cancelled, **published only after every line is released and the refund is done**; quote fixed at request time, per-line cost + penalty (Phase 5) |
 | `ChargeCustomer` | command | payment.commands | booking (saga) | payment | Charge the customer; `idempotencyKey = <sagaId>:charge` |
-| `RefundPayment` | command | payment.commands | booking (saga) | payment | Compensation; `idempotencyKey = <sagaId>:refund` |
+| `RefundPayment` | command | payment.commands | booking (saga) | payment | Compensation, full amount: `idempotencyKey = <sagaId>:refund`. Customer cancellation, partial amount: `<sagaId>:cancel-refund` (Phase 5) |
 | `PaymentCaptured` | event | payment.events | payment | booking, ledger, notification | Money captured |
 | `PaymentFailed` | event | payment.events | payment | booking, notification | Definitive decline (not a timeout) |
 | `PaymentRefunded` | event | payment.events | payment | booking, ledger, notification | Money returned |
@@ -168,6 +168,12 @@ links to the old one (`replay_of`).
 `BookingLine.supplierCountry` was added as `["null", "string"]` with `"default": null`: old consumers ignore it, new
 consumers reading old events get `null` (ledger then falls back to a Saturday/Sunday calendar for payouts).
 `BookingConfirmed.paymentId`, optional since Phase 1, is now filled.
+
+### Evolution in practice (Phase 5)
+`BookingCancelled` gained `cancellationDate` (`["null", date]`, default `null`) and `lines` (array of
+`CancelledLine {lineId, supplierId, cost, penalty}`, default `[]`). Both are FULL_TRANSITIVE compatible: an old
+reader ignores them, a new reader of an old event gets `null` / an empty list, and the ledger then reverses only the
+refunded revenue. No `BookingCancelled` was ever produced before Phase 5, but the rule is followed anyway.
 
 **Build gotcha:** `avro-maven-plugin` only regenerates schemas whose `.avsc` changed. A record that *embeds* the
 changed one (`BookingConfirmed` embeds `BookingLine`) keeps the old embedded schema in its generated `SCHEMA$`, so

@@ -48,18 +48,19 @@ flowchart LR
         ss[supplier-service<br/>mock suppliers · inventory · holds]
         ps[payment-service<br/>charges · refunds · idempotency]
         ls[ledger-service<br/>double-entry · payouts · reconciliation]
-        ns[notification-service<br/>email / SMS stubs]
+        ns[notification-service<br/>e-mail over SMTP]
     end
 
     kc[(Keycloak)]
     redis[(Redis)]
+    smtp[(SMTP<br/>Mailpit locally)]
     kafka{{Kafka x3 · KRaft}}
     sr[(Schema Registry)]
     dbz[Kafka Connect<br/>Debezium]
 
     agent -->|HTTPS + JWT| gw
     ops -->|reports| gw
-    gw -.->|validate token| kc
+    gw -.->|JWKS: verify token signatures| kc
     gw -.->|token buckets| redis
     gw --> bs
     gw --> ps
@@ -77,18 +78,24 @@ flowchart LR
     kafka -->|booking / payment events| ls
     kafka -->|booking / payment / ledger events| ns
     kafka -.->|schemas| sr
+    ns -->|e-mail| smtp
 ```
+
+Phase 5: agents and ops log in at Keycloak and call the gateway with a bearer JWT. The gateway is the only component
+that sees tokens; services receive the caller as `X-Customer-Id` / `X-User-Roles`
+([ADR-0016](adr/0016-edge-authentication-and-identity-propagation.md)) and requests are rate-limited per customer
+in Redis ([ADR-0017](adr/0017-rate-limiting.md)).
 
 ## 3. Services and data ownership
 
 | Service | Responsibility | Owns (database) | Inbound | Outbound |
 |---|---|---|---|---|
-| **api-gateway** | Single entry point, JWT validation (Keycloak), Redis token-bucket rate limiting, correlation-id | none (Redis for counters) | HTTPS | HTTP to services |
-| **booking-service** | Tours, booking API, **saga orchestrator**, cancellation quotes | `booking_db`: tours, bookings, booking_lines, saga_instance, outbox, processed_event | REST, `payment.events` | HTTP → supplier-service; outbox → `booking.events`, `payment.commands` |
+| **api-gateway** | Single entry point: JWT validation (Keycloak), route-level roles, identity headers, Redis token-bucket rate limiting per customer, correlation id | none (Redis for buckets) | HTTPS + bearer JWT | HTTP to services (`X-Customer-Id`, `X-User-Roles`, `X-Correlation-Id`; no token) |
+| **booking-service** | Tours, booking API, **saga orchestrator**, cancellations (quote, partial refund, release), ownership checks | `booking_db`: tours, bookings, booking_lines, saga_instance, outbox, processed_event | REST, `payment.events` | HTTP → supplier-service; outbox → `booking.events`, `payment.commands` |
 | **supplier-service** | Simulates 10 supplier types: inventory/allotments, holds with TTL, confirmations; configurable latency and failure rate | `supplier_db`: inventory (version column + CHECK), holds keyed by idempotency key | REST (hold / confirm / release) | none |
 | **payment-service** | Customer charges & refunds; **Idempotency-Key** on API and commands | `payment_db`: payments, idempotency_record, outbox, processed_event | REST, `payment.commands` | outbox → `payment.events` |
 | **ledger-service** | Double-entry journal, supplier payouts on working days, daily reconciliation | `ledger_db`: accounts, journal_entry, posting, payout, outbox, processed_event | `booking.events`, `payment.events` | outbox → `ledger.events` |
-| **notification-service** | Email/SMS stubs, one notification per event | `notification_db`: notification_log (dedupe) | `booking.events`, `payment.events`, `ledger.events` | (stub senders) |
+| **notification-service** | One e-mail per booking event (received, confirmed, failed, cancelled) | `notification_db`: customer_contact, notification, processed_event, dead_letter | `booking.events` | SMTP (Message-ID = notification id) |
 
 **Rule:** no service reads another service's database. Data crosses boundaries only as API calls or events.
 (See [ADR-0004](adr/0004-database-per-service.md).)
@@ -177,7 +184,36 @@ Implemented in Phase 3 ([ADR-0012](adr/0012-compensation-semantics.md)):
 - After `compensation-max-attempts` the saga is parked in `NEEDS_ATTENTION`; an operator lists parked sagas
   (`GET /api/v1/admin/sagas/needs-attention`) and resumes one (`POST /api/v1/admin/sagas/{id}/retry-compensation`).
 
-### 5.3 Saga state machine (technical state, separate from booking status)
+### 5.3 Customer cancellation (Phase 5)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Customer (via gateway)
+    participant B as booking-service
+    participant P as payment-service
+    participant S as supplier-service
+    participant L as ledger-service
+
+    C->>B: POST /bookings/{id}/cancellation {reason}
+    B->>B: TX { quote fixed for today, booking CANCELLING, saga COMPLETED → CANCELLING }
+    B-->>C: 202 + quote (penalty, refund)
+    B->>B: TX { payment REFUND_REQUESTED, outbox RefundPayment(<sagaId>:cancel-refund, refund) }
+    par release every line with its original hold key
+        B->>S: release <sagaId>:<line1> … <lineN>
+    end
+    P-->>B: PaymentRefunded
+    B->>B: TX { lines RELEASED, booking CANCELLED, saga CANCELLED, outbox BookingCancelled }
+    B--)L: BookingCancelled (per-line cost + penalty) → reversing entry, negative supplier obligations
+```
+
+- The quote is fixed at request time and stored; refund, event and ledger use the stored numbers.
+- `CANCELLED` requires every line released and the payment `REFUNDED`, or still `CAPTURED` when the refund is 0
+  (aggregate + DB `CHECK`).
+- No deadline; parks in `NEEDS_ATTENTION` after N attempts without progress; the operator retry resumes the
+  cancellation. Details: [ADR-0018](adr/0018-customer-cancellation.md).
+
+### 5.4 Saga state machine (technical state, separate from booking status)
 
 ```mermaid
 stateDiagram-v2
@@ -194,11 +230,16 @@ stateDiagram-v2
     COMPENSATING --> COMPENSATED: every line RELEASED / REJECTED, refund done
     COMPENSATING --> NEEDS_ATTENTION: compensation retries exhausted (alert a human)
     NEEDS_ATTENTION --> COMPENSATING: operator retry-compensation
+    COMPLETED --> CANCELLING: customer cancels (Phase 5)
+    CANCELLING --> CANCELLED: every line RELEASED, refund done
+    CANCELLING --> NEEDS_ATTENTION: release retries exhausted
+    NEEDS_ATTENTION --> CANCELLING: operator retry (cancellation)
     COMPLETED --> [*]
     COMPENSATED --> [*]
+    CANCELLED --> [*]
 ```
 
-### 5.4 How the saga survives crashes
+### 5.5 How the saga survives crashes
 
 - Every step is **"record intent → call → record outcome"**, each record in its own short DB transaction.
 - A step's idempotency key is **deterministic** (`<sagaId>:<lineId>`). Re-running a step after a crash sends the same
@@ -211,6 +252,10 @@ stateDiagram-v2
   re-reads and re-decides. Claiming a saga bumps its version too, which fences off a runner whose lease expired.
 - Timeout budget: HTTP read timeout (2 s) × in-call retries (3) is far below the saga lease (30 s), so a slow call
   never outlives its lease.
+
+- A kick that arrives while the same saga is already running on this instance (e.g. a payment reply) is not
+  dropped: the runner runs the saga once more when the current run ends. Without that, a run fenced off by the reply
+  itself would leave the saga idle until its lease expired.
 
 - `CHARGING` has **no deadline**: while a charge may still succeed, the saga waits instead of compensating
   ([ADR-0014](adr/0014-payment-step-and-unknown-outcomes.md)). A booking is never `CONFIRMED` unpaid nor `FAILED`
@@ -228,7 +273,8 @@ Full reasoning: [ADR-0001](adr/0001-orchestrated-saga.md), [ADR-0011](adr/0011-s
 
 | Hop | Mechanism | Guarantee |
 |---|---|---|
-| Client → booking DB | One ACID transaction; optional `Idempotency-Key` on `POST /bookings` | Exactly-once acceptance |
+| Client → gateway | JWT validated locally (JWKS), identity headers overwritten, per-customer token bucket | Authenticated, spoof-proof, rate-limited (fails open) |
+| Client → booking DB | One ACID transaction; optional `Idempotency-Key` on `POST /bookings`; cancellation is idempotent by state | Exactly-once acceptance |
 | Service DB → Kafka | Transactional outbox, Debezium reads the WAL | At-least-once (duplicates possible on connector restart) |
 | Debezium → broker | Idempotent producer, `acks=all`, RF 3 / min ISR 2 | No loss of acknowledged writes, no broker-level duplicates |
 | Kafka → consumer side effect | `processed_event(event_id)` insert **in the same DB transaction** as the side effect, offset committed after | Effectively-once |
@@ -236,6 +282,7 @@ Full reasoning: [ADR-0001](adr/0001-orchestrated-saga.md), [ADR-0011](adr/0011-s
 | saga → payment-service | `ChargeCustomer`/`RefundPayment` via the outbox; payment dedupes on the command's idempotency key (+ fingerprint) | Effectively-once |
 | payment → PSP | Idempotency key forwarded to the PSP; unknown outcome → status lookup by key before any new call | Effectively-once (no double charge) |
 | payment/booking events → ledger | Journal entry `source_key` unique (business fact), `ON CONFLICT DO NOTHING` | Effectively-once postings |
+| notification → SMTP | Dispatcher lease → send → mark SENT; `Message-ID` = notification id | At-least-once, recognisable duplicates |
 | Failing / poison message | Non-blocking retry topics (1 s, 10 s, 60 s) → DLT → `dead_letter` table → replay API | Nothing dropped silently |
 
 **Where Kafka's own exactly-once is used:** idempotent producers everywhere and `isolation.level=read_committed` on
@@ -268,6 +315,12 @@ needs a transactional Connect setup. Correctness never depends on it. See [ADR-0
 | payment-service **crashes** between commit and PSP call | Recovery poller finds the due `PENDING` row and processes it under a lease | The command was recorded before it was acknowledged |
 | A code path writes an **unbalanced or modified** journal entry | Deferred trigger fails the commit; `UPDATE`/`DELETE` rejected by append-only triggers | The books cannot be corrupted, only appended to |
 | Ledger and payment side **disagree** on a day | Daily reconciliation stores `MISSING_IN_LEDGER` / `MISSING_IN_PAYMENTS` / `AMOUNT_MISMATCH` and publishes `ReconciliationCompleted` | Found within a day, per PSP reference; an unreachable report fails the run instead of claiming "balanced" |
+| **Redis** down | Rate limiter fails open (250 ms timeouts); gateway stays ready | Throttling paused, API keeps working ([ADR-0017](adr/0017-rate-limiting.md)) |
+| **Keycloak** down | Existing tokens keep validating (cached JWKS, local checks); only new logins fail | No per-request dependency on the IdP |
+| Client sends a forged `X-Customer-Id` | Gateway removes it and sets the one from the validated token | Identity cannot be spoofed through the edge |
+| **SMTP** down / slow | Bounded JavaMail timeouts; notification retried with backoff, then `FAILED` (alertable); service stays ready | The e-mail is late, never lost silently |
+| Cancellation release keeps failing | Saga retries, then `NEEDS_ATTENTION`; booking stays `CANCELLING`, refund still completes | Never `CANCELLED` while a line may be held; operator resumes as a cancellation |
+| Cancellation arrives at the ledger **after the payout** | Negative obligation set off against the supplier's next payout | No rewrite of paid history; the books still balance |
 | Postgres down | Service readiness fails → gateway returns 503; nothing is acknowledged that wasn't persisted | RPO 0 for acknowledged requests |
 
 Phase 7 turns each row into an automated chaos test.
@@ -334,7 +387,7 @@ TourLedger/
 | 2 | booking-service + supplier-service, saga happy path | ✅ |
 | 3 | Compensation, outbox + Debezium, idempotent consumers, retries, DLT + replay (notification-service consumer) | ✅ |
 | 4 | payment-service + ledger-service, saga CHARGING step, double-entry, reconciliation, payouts | ✅ |
-| 5 | Gateway, Keycloak JWT, Redis rate limiting, notification-service (email adapter, cancellations) | ⏳ |
+| 5 | Gateway (Keycloak JWT, identity headers, Redis rate limiting, correlation id), customer cancellations, SMTP e-mail | ✅ |
 | 6 | OpenTelemetry, Prometheus, Grafana, Tempo dashboards | ⏳ |
 | 7 | k6 load tests, chaos tests, results report | ⏳ |
 | 8 | Kubernetes + Helm, GitHub Actions CI/CD, final README | ⏳ |

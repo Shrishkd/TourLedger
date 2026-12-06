@@ -5,11 +5,14 @@ be fully compensated**, and every cent is recorded in a **double-entry ledger**.
 load and chaos) distributed-systems fundamentals: sagas, the transactional outbox, CDC, idempotency, schema evolution,
 resilience and observability.
 
-> **Status: Phase 4 of 8.** The booking saga holds suppliers, **charges the customer** through payment-service
+> **Status: Phase 5 of 8.** The booking saga holds suppliers, **charges the customer** through payment-service
 > (async Kafka commands, a simulated PSP with fault injection, unknown outcomes resolved by status lookup, never by
-> charging twice), confirms, or compensates and **refunds**. Every cent lands in an **append-only double-entry
-> ledger** whose balance is enforced by the database, reconciled daily against the payment side, with supplier
-> payouts value-dated on each supplier country's working days. See the [roadmap](#roadmap).
+> charging twice), confirms, or compensates and **refunds**. Customers can **cancel** a confirmed booking: the quote
+> is fixed on supplier working-day deadlines, the customer gets a partial refund, every supplier line is released and
+> the ledger books the reversal. Every cent lands in an **append-only double-entry ledger** whose balance is enforced
+> by the database and reconciled daily. Everything sits behind an **API gateway** that validates **Keycloak JWTs**,
+> forwards a spoof-proof identity, rate-limits per customer in **Redis**, and customers get real **e-mail**
+> (Mailpit locally). See the [roadmap](#roadmap).
 
 ## Guarantees
 
@@ -56,7 +59,7 @@ JUnit 5 · ArchUnit · Testcontainers · k6
 Prerequisites: Docker Desktop (≈ 6 GB RAM for Docker), JDK 21 (or no JDK at all; see below).
 
 ```bash
-# 1. Start the platform (Kafka x3, Schema Registry, Kafka Connect/Debezium, Postgres, Redis, Kafka UI)
+# 1. Start the platform (Kafka x3, Schema Registry, Kafka Connect/Debezium, Postgres, Redis, Keycloak, Mailpit, Kafka UI)
 docker compose up -d
 
 # 2. Watch it become healthy (kafka-init exits 0 after creating topics)
@@ -79,6 +82,9 @@ docker run --rm -v "$PWD":/workspace -w /workspace maven:3.9-eclipse-temurin-21 
 | Kafka Connect REST | http://localhost:8083 |
 | Kafka bootstrap (from host) | `localhost:19092,localhost:29092,localhost:39092` |
 | Postgres | `localhost:5432` (`booking/booking` → `booking_db`, ...) |
+| Keycloak (admin `admin/admin`, realm `tourledger`) | http://localhost:8180 |
+| Mailpit (inbox for every e-mail the platform sends) | http://localhost:8025 |
+| API gateway (the only public entry point, from Phase 5) | http://localhost:8080 |
 
 Stop with `docker compose down` (add `-v` to wipe the database volume).
 
@@ -179,6 +185,37 @@ curl -X POST 'localhost:8104/api/v1/payouts/run?date=2026-12-25'
 curl -X POST "localhost:8104/api/v1/reconciliations?date=$(date -u +%F)"
 ```
 
+### Try the gateway, security and cancellations (Phase 5)
+
+```bash
+./mvnw -pl services/api-gateway -am spring-boot:run           # :8080, needs Keycloak + Redis from compose
+NOTIFICATION_EMAIL_TRANSPORT=smtp ./mvnw -pl services/notification-service -am spring-boot:run   # :8105 → Mailpit
+
+# Log in (demo users: agency-42/agency-42, agency-7/agency-7, ops-alice/ops-alice). Direct password grant is
+# enabled on the demo client ONLY for curl; a front end uses the authorization code flow with PKCE.
+TOKEN=$(curl -s localhost:8180/realms/tourledger/protocol/openid-connect/token \
+  -d grant_type=password -d client_id=tourledger-demo -d username=agency-42 -d password=agency-42 | jq -r .access_token)
+
+curl -i localhost:8080/api/v1/bookings                                      # 401: no token
+curl -H "Authorization: Bearer $TOKEN" localhost:8080/api/v1/bookings       # only agency-42's bookings
+curl -H "Authorization: Bearer $TOKEN" -H 'X-Customer-Id: agency-7' localhost:8080/api/v1/bookings   # header ignored
+curl -i -H "Authorization: Bearer $TOKEN" localhost:8080/api/v1/ledger/accounts                     # 403: ops only
+
+# Book through the gateway (same body as above, with "Authorization: Bearer $TOKEN"), wait for CONFIRMED, then cancel:
+curl -i -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+     localhost:8080/api/v1/bookings/{id}/cancellation -d '{"reason": "change of plans"}'   # 202 + fixed quote
+curl -H "Authorization: Bearer $TOKEN" localhost:8080/api/v1/bookings/{id}   # CANCELLING → CANCELLED, payment REFUNDED
+# Ledger (ops token): BookingCancelled reverses refunded revenue and released supplier costs
+# E-mails ("received", "confirmed", "cancelled"): http://localhost:8025
+
+# Rate limiting: booking writes allow a burst of 10, then 2/s per customer → HTTP 429 with X-RateLimit-* headers
+for i in $(seq 1 15); do curl -s -o /dev/null -w '%{http_code} ' -X POST -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' localhost:8080/api/v1/bookings -d '{}'; done; echo
+```
+
+Services still listen on their own ports for local debugging; behind the gateway they trust `X-Customer-Id` /
+`X-User-Roles` (in Kubernetes a NetworkPolicy makes the gateway their only caller, Phase 8).
+
 The whole outbox path can also be checked without compose, against a real Debezium in Testcontainers
 (~2.5 GB of Docker memory):
 
@@ -276,6 +313,59 @@ docs/                   architecture, domain model, event catalogue, ADRs
   `BookingLine` schema (the new field vanished until a `clean` build); DLT error headers named differently for
   blocking (`kafka_dlt-exception-*`) and non-blocking retries.
 
+## What Phase 5 delivers
+
+- **API gateway as the security edge** ([ADR-0016](docs/adr/0016-edge-authentication-and-identity-propagation.md)):
+  - Spring Cloud Gateway (WebFlux) as an OAuth2 resource server: Keycloak JWTs are validated locally (JWKS
+    signature, issuer, **audience**, expiry).
+  - Route-level roles: `customer` / `ops`; unrouted paths are closed by default.
+  - Client-sent identity headers are stripped and re-set from the token, and the token itself is **not forwarded**.
+  - Every response carries an `X-Correlation-Id`, including 401/403/429.
+- **Rate limiting** ([ADR-0017](docs/adr/0017-rate-limiting.md)):
+  - Redis token buckets per customer, shared by all gateway replicas; a tighter budget for booking writes than for
+    reads.
+  - **Fails open** with 250 ms Redis timeouts, and Redis health is excluded from readiness.
+- **Customer cancellation** ([ADR-0018](docs/adr/0018-customer-cancellation.md)):
+  - `POST /bookings/{id}/cancellation` fixes the quote on supplier working-day deadlines and stores it.
+  - The booking's own saga is reopened (`COMPLETED → CANCELLING → CANCELLED`): a partial refund with its own key,
+    every line released with its original hold key, `BookingCancelled` with per-line cost and penalty.
+  - Idempotent: a retry sends no second refund. Operator retry from `NEEDS_ATTENTION`.
+  - DB `CHECK`: `CANCELLED` only when refunded (or nothing to refund).
+- **Ledger reversal**:
+  - a `BOOKING_CANCELLED` entry (Dr Revenue / Cr Deposits for the refund, Dr Payables / Cr Cost of sales for cost −
+    penalty) that balances on its own, so it can be booked even before its confirmation;
+  - supplier obligations become signed rows, so payouts pay the **net** and a cancellation after the payout is set
+    off against the supplier's next payout.
+- **Real e-mail**:
+  - SMTP adapter (Mailpit in compose and in the IT), with the notification id as `Message-ID`;
+  - bounded JavaMail timeouts; SMTP failures are retried; mail health is not part of readiness.
+- **Ownership**: customers only see, book and cancel their own bookings (foreign booking = 404); `GET /bookings`
+  lists the caller's bookings.
+- **Keycloak + Mailpit in compose**, realm as code (`infra/keycloak/tourledger-realm.json`: roles, demo users,
+  audience mapper).
+- **Tests**:
+  - gateway ITs with real RS256 tokens, a JWKS stub and real Redis:
+    - forged, expired, wrong-audience and garbage tokens are rejected;
+    - spoofed headers are overwritten, and the token is not forwarded;
+    - customers get 403 on ops routes, and unrouted paths are closed;
+    - 429 after the burst, with separate buckets per customer;
+    - with Redis down, requests still pass (fail open).
+  - Checked by hand against the real Keycloak container.
+  - Saga ITs:
+    - partial refund, release keys and event contents;
+    - an idempotent retry;
+    - `NEEDS_ATTENTION` → operator retry → `CANCELLED`;
+    - ownership.
+  - Ledger ITs:
+    - a duplicate cancellation;
+    - a cancellation after the payout (set off);
+    - a cancellation booked before its confirmation.
+  - Mailpit IT: event → inbox once, with Message-ID.
+- **Bug the tests caught**:
+  - The saga runner's local de-duplication dropped a kick that arrived while the same saga was running.
+  - When the payment reply's own update fenced off that run, the saga sat idle for the whole 30 s lease.
+  - The runner now runs once more after such a kick.
+
 ## Roadmap
 
 | Phase | Scope | Status |
@@ -284,7 +374,7 @@ docs/                   architecture, domain model, event catalogue, ADRs
 | 2 | booking-service + supplier-service, saga happy path | ✅ |
 | 3 | Compensation, outbox + Debezium, idempotent consumers, retries, DLT + replay | ✅ |
 | 4 | payment-service + ledger-service, CHARGING step, double-entry, reconciliation, payouts | ✅ |
-| 5 | Gateway, Keycloak JWT, Redis rate limiting, notification-service (real e-mail, cancellations) | ⏳ |
+| 5 | Gateway (Keycloak JWT, identity headers, Redis rate limiting), customer cancellations, real e-mail | ✅ |
 | 6 | OpenTelemetry, Prometheus, Grafana, Tempo dashboards | ⏳ |
 | 7 | k6 load tests (target ≥ 1,000 bookings/s), chaos tests, results report | ⏳ |
 | 8 | Kubernetes + Helm, GitHub Actions CI/CD, final polish | ⏳ |
