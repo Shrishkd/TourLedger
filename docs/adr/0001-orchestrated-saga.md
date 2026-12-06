@@ -1,6 +1,6 @@
 # ADR-0001: Orchestrated saga for multi-supplier bookings
 
-- **Status:** Accepted
+- **Status:** Accepted (key format and execution details refined by [ADR-0011](0011-saga-execution-and-resilience.md))
 - **Date:** 2026-12-06
 
 ## Context
@@ -14,7 +14,8 @@ Use an **orchestrated saga**, owned by booking-service:
 
 - A persisted `saga_instance` (state, current step, per-line step status, attempt counters, `next_attempt_at`,
   deadline) drives the flow: **reserve all → charge → confirm all**, or **compensate** in reverse.
-- Each step is idempotent with a **deterministic key** (`sagaId:lineId:hold`), so re-execution after a crash is safe.
+- Each step is idempotent with a **deterministic key** (`<sagaId>:<lineId>`: one hold resource per line, and
+  confirm/release are transitions of it), so re-execution after a crash is safe.
 - Each step is "record intent → call → record outcome", each record a separate short local transaction.
 - A recovery worker resumes stalled sagas using `SELECT ... FOR UPDATE SKIP LOCKED`.
 - The `Booking` aggregate independently enforces the invariant (cannot `fail()` while any line may hold inventory),

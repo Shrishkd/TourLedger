@@ -172,7 +172,7 @@ is what stops phantom bookings: inventory held at a supplier that we have forgot
    or `CANCELLING`.
 6. `completeCancellation()` only after every line is released.
 7. Line and booking state machines reject illegal transitions (`IllegalStateTransitionException`).
-8. Optimistic concurrency: `version` is incremented on every persisted change (`@Version` in the JPA adapter).
+8. Optimistic concurrency: `version` is incremented on every persisted change (`UPDATE ... WHERE version = ?` in the JDBC adapter, ADR-0010).
 
 ### 3.5 Cancellation deadlines on working days
 
@@ -206,7 +206,7 @@ Weekends are configurable per country (Fri–Sat in Israel, for example), so the
 
 | Concept | Notes |
 |---|---|
-| `Inventory(supplierId, productCode, date, total, held, confirmed, version)` | One row per product per day. `available = total − held − confirmed`. Updated with **optimistic locking** (`@Version`): two concurrent holds on the last unit cannot both succeed. |
+| `Inventory(supplierId, productCode, date, total, held, confirmed, version)` | One row per product per day. `available = total − held − confirmed`. Updated with **optimistic locking** (version column) plus a DB `CHECK (held + confirmed <= capacity)`: two concurrent holds on the last unit cannot both succeed. |
 | `Hold(holdId, idempotencyKey UNIQUE, lines, status, expiresAt)` | Statuses: HELD → CONFIRMED / RELEASED / EXPIRED. Same idempotency key → same hold returned (HTTP 200 instead of 201). |
 | Expiry sweeper | Releases holds past `expiresAt`: the safety net under the saga. |
 | Fault injection | Per supplier type: latency distribution, error rate, timeout rate, and *"commit then drop the response"* (the nastiest real-world failure). |

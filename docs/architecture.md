@@ -85,7 +85,7 @@ flowchart LR
 |---|---|---|---|---|
 | **api-gateway** | Single entry point, JWT validation (Keycloak), Redis token-bucket rate limiting, correlation-id | none (Redis for counters) | HTTPS | HTTP to services |
 | **booking-service** | Tours, booking API, **saga orchestrator**, cancellation quotes | `booking_db`: tours, bookings, booking_lines, saga_instance, outbox, processed_event | REST, `payment.events` | HTTP → supplier-service; outbox → `booking.events`, `payment.commands` |
-| **supplier-service** | Simulates 10 supplier types: inventory/allotments, holds with TTL, confirmations; configurable latency and failure rate | `supplier_db`: inventory (`@Version`), holds, idempotency | REST (hold / confirm / release) | none |
+| **supplier-service** | Simulates 10 supplier types: inventory/allotments, holds with TTL, confirmations; configurable latency and failure rate | `supplier_db`: inventory (version column + CHECK), holds keyed by idempotency key | REST (hold / confirm / release) | none |
 | **payment-service** | Customer charges & refunds; **Idempotency-Key** on API and commands | `payment_db`: payments, idempotency_record, outbox, processed_event | REST, `payment.commands` | outbox → `payment.events` |
 | **ledger-service** | Double-entry journal, supplier payouts on working days, daily reconciliation | `ledger_db`: accounts, journal_entry, posting, payout, outbox, processed_event | `booking.events`, `payment.events` | outbox → `ledger.events` |
 | **notification-service** | Email/SMS stubs, one notification per event | `notification_db`: notification_log (dedupe) | `booking.events`, `payment.events`, `ledger.events` | (stub senders) |
@@ -129,7 +129,7 @@ sequenceDiagram
     B-->>C: 202 Accepted, Location: /bookings/{id}
 
     par one hold per supplier line (parallel, virtual threads)
-        B->>S: POST /holds  key=sagaId:lineId:hold
+        B->>S: PUT /holds/{sagaId}:{lineId}  (idempotent)
         S-->>B: 201 HELD (expires in 15 min)
     end
     B->>BDB: TX { lines HELD, saga CHARGING, outbox ChargeCustomer }
@@ -138,7 +138,7 @@ sequenceDiagram
     P->>P: TX { payment CAPTURED, processed_event, outbox PaymentCaptured }
     P--)K: payment.events
     K--)B: PaymentCaptured
-    B->>S: POST /holds/{id}/confirm  key=sagaId:lineId:confirm
+    B->>S: POST /holds/{sagaId}:{lineId}/confirm  (idempotent)
     S-->>B: 200 CONFIRMED, supplierRef
     B->>BDB: TX { booking CONFIRMED, saga COMPLETED, outbox BookingConfirmed }
     BDB--)K: booking.events
@@ -146,7 +146,8 @@ sequenceDiagram
 ```
 
 Phase 2 implements the saga without the payment step (hold → confirm). Phase 4 inserts the charge step.
-Steps are data (an ordered list), so inserting one doesn't rewrite the orchestrator.
+Each saga state maps to one step method, so the charge step is one new state (`CHARGING`)
+between `RESERVING` and `CONFIRMING` plus one method; the existing steps don't change.
 
 ### 5.2 Compensation: one supplier says no
 
@@ -159,7 +160,7 @@ sequenceDiagram
 
     B->>S: hold hotel  → HELD
     B->>S: hold coach  → (timeout: outcome UNKNOWN)
-    B->>S: hold guide  → 409 SOLD_OUT (definitive)
+    B->>S: hold guide  → 200 REJECTED SOLD_OUT (definitive)
     B->>BDB: TX { guide REJECTED, saga COMPENSATING }
     Note over B: The coach hold is HOLD_REQUESTED, not failed.<br/>It may exist at the supplier, so it must be released too.
     B->>S: release hotel (idempotent)  → RELEASED
@@ -188,15 +189,18 @@ stateDiagram-v2
 ### 5.4 How the saga survives crashes
 
 - Every step is **"record intent → call → record outcome"**, each record in its own short DB transaction.
-- A step's idempotency key is **deterministic** (`sagaId:lineId:hold`). Re-running a step after a crash sends the same
+- A step's idempotency key is **deterministic** (`<sagaId>:<lineId>`). Re-running a step after a crash sends the same
   key, and the supplier returns the original result instead of holding twice.
 - A **saga recovery worker** picks sagas whose `next_attempt_at` has passed with
   `SELECT ... FOR UPDATE SKIP LOCKED`, so many booking-service instances can share the work without double-processing.
 - Supplier holds have a **TTL** (e.g. 15 min). If everything else fails, the supplier expires the hold itself.
   That is the safety net, not the plan.
-- Concurrent updates to one booking are rejected by **optimistic locking** (`@Version`): the loser re-reads and re-decides.
+- Concurrent updates to one booking are rejected by **optimistic locking** (`UPDATE ... WHERE version = ?`): the loser
+  re-reads and re-decides. Claiming a saga bumps its version too, which fences off a runner whose lease expired.
+- Timeout budget: HTTP read timeout (2 s) × in-call retries (3) is far below the saga lease (30 s), so a slow call
+  never outlives its lease.
 
-Full reasoning: [ADR-0001](adr/0001-orchestrated-saga.md).
+Full reasoning: [ADR-0001](adr/0001-orchestrated-saga.md), [ADR-0011](adr/0011-saga-execution-and-resilience.md).
 
 ---
 

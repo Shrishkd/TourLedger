@@ -21,13 +21,13 @@ com.tourledger.<service>
 │   └── saga/          (booking only) orchestrator
 ├── adapter/
 │   ├── in/            web (REST), messaging (Kafka listeners), scheduler
-│   └── out/           persistence (JPA), supplier/psp clients, outbox
+│   └── out/           persistence (plain JDBC, ADR-0010), supplier/psp clients, outbox
 └── config/            Spring wiring
 ```
 
 - Dependencies point **inwards only**: adapter → application → domain. **ArchUnit tests fail the build** if the
   domain imports Spring/JPA/Kafka/Avro, if application imports adapters, or if inbound adapters call outbound adapters.
-- Domain objects are **separate from JPA entities**; mappers live in the persistence adapter.
+- Domain objects are **separate from persistence rows**; mapping lives in the persistence adapter (plain JDBC, see ADR-0010).
 - Avro-generated event classes are used **only in adapters**; the domain never sees a wire format.
 - **Shared kernel** (`libs/shared-kernel`) contains only `Money` and `WorkingDayCalendar`: tiny, stable, zero
   dependencies, needed by several contexts with identical semantics. Nothing else is shared.

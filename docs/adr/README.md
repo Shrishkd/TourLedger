@@ -15,3 +15,5 @@ ADRs are immutable once accepted; a changed decision gets a new ADR that superse
 | [0007](0007-saga-step-transports.md) | Sync HTTP to suppliers, async Kafka to payments, 202-Accepted API | Accepted |
 | [0008](0008-money-as-minor-units.md) | Money as `long` minor units; one currency per booking | Accepted |
 | [0009](0009-delivery-semantics.md) | At-least-once + idempotency everywhere ("effectively once") | Accepted |
+| [0010](0010-plain-jdbc-over-jpa.md) | Plain JDBC (JdbcClient) + explicit optimistic locking instead of JPA | Accepted |
+| [0011](0011-saga-execution-and-resilience.md) | Saga execution: leases + SKIP LOCKED, version fencing, unknown outcomes, layered retries | Accepted |
