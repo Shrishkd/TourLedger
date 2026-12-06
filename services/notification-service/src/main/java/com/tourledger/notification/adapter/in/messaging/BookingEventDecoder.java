@@ -70,6 +70,7 @@ class BookingEventDecoder {
             case "SUPPLIER_REJECTED" -> "a supplier had no availability";
             case "SUPPLIER_CONFIRM_REFUSED" -> "a supplier could not confirm in time";
             case "SAGA_DEADLINE_EXCEEDED" -> "our suppliers did not answer in time";
+            case "PAYMENT_DECLINED" -> "the payment was declined";
             default -> "a technical problem";
         };
     }
