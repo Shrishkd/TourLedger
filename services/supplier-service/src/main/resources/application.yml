@@ -1,0 +1,29 @@
+server:
+  port: ${SERVER_PORT:8102}
+  shutdown: graceful
+
+spring:
+  application:
+    name: supplier-service
+  threads:
+    virtual:
+      enabled: true
+  lifecycle:
+    timeout-per-shutdown-phase: 20s
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics
+  endpoint:
+    health:
+      probes:
+        enabled: true
+  info:
+    env:
+      enabled: true
+
+info:
+  service:
+    description: Mock supplier systems (hotel, coach, guide...) with inventory, holds and configurable latency/failure.

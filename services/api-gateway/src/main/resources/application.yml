@@ -1,0 +1,36 @@
+server:
+  port: ${SERVER_PORT:8080}
+  shutdown: graceful
+
+spring:
+  application:
+    name: api-gateway
+  cloud:
+    gateway:
+      server:
+        webflux:
+          # Only public, customer-facing APIs are routed. supplier-service and ledger internals stay private.
+          routes:
+            - id: bookings
+              uri: ${BOOKING_SERVICE_URL:http://localhost:8101}
+              predicates:
+                - Path=/api/v1/tours/**,/api/v1/bookings/**
+            - id: payments
+              uri: ${PAYMENT_SERVICE_URL:http://localhost:8103}
+              predicates:
+                - Path=/api/v1/payments/**
+            - id: ledger-reports
+              uri: ${LEDGER_SERVICE_URL:http://localhost:8104}
+              predicates:
+                - Path=/api/v1/ledger/**
+          # Phase 5 adds: JWT validation (Keycloak), RequestRateLimiter backed by Redis, correlation-id filter.
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,gateway
+  endpoint:
+    health:
+      probes:
+        enabled: true
