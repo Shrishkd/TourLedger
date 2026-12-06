@@ -1,6 +1,7 @@
 package com.tourledger.booking.adapter.in.web;
 
 import com.tourledger.booking.application.port.in.BookingQueries.BookingView;
+import com.tourledger.booking.application.port.out.BookingRepository.BookingSummary;
 import com.tourledger.booking.application.saga.SagaInstance;
 import com.tourledger.booking.domain.model.Booking;
 import com.tourledger.booking.domain.model.BookingLine;
@@ -59,7 +60,7 @@ final class BookingDtos {
 
     record BookingResponse(UUID id, UUID tourId, String customerId, String status, String failureReason,
                            MoneyDto totalSellPrice, MoneyDto totalCost, PaymentResponse payment, long version,
-                           List<LineResponse> lines, SagaResponse saga) {
+                           List<LineResponse> lines, CancellationResponse cancellation, SagaResponse saga) {
 
         static BookingResponse from(BookingView view) {
             Booking b = view.booking();
@@ -68,7 +69,30 @@ final class BookingDtos {
                     new PaymentResponse(b.payment().name(), b.paymentId().orElse(null),
                             b.paymentDeclineCode().orElse(null)),
                     b.version(), b.lines().stream().map(LineResponse::from).toList(),
-                    view.saga() == null ? null : SagaResponse.from(view.saga()));
+                    CancellationResponse.from(b), view.saga() == null ? null : SagaResponse.from(view.saga()));
+        }
+    }
+
+    /** @param reason free text from the customer, kept with the booking and sent in BookingCancelled */
+    record CancelBookingRequest(@NotBlank @Size(max = 500) String reason) {
+    }
+
+    /** The quote fixed when the cancellation was requested, plus where the booking is now. */
+    record CancellationResponse(UUID bookingId, String status, String paymentStatus, String reason,
+                                CancellationQuoteResponse quote) {
+
+        static CancellationResponse from(Booking b) {
+            return b.cancellation().map(c -> new CancellationResponse(b.id().value(), b.status().name(),
+                    b.payment().name(), c.reason(), CancellationQuoteResponse.from(c.quote()))).orElse(null);
+        }
+    }
+
+    record BookingSummaryResponse(UUID id, UUID tourId, String status, String paymentStatus, MoneyDto totalSellPrice,
+                                  Instant createdAt) {
+
+        static BookingSummaryResponse from(BookingSummary s) {
+            return new BookingSummaryResponse(s.bookingId().value(), s.tourId().value(), s.status().name(),
+                    s.payment().name(), MoneyDto.from(s.totalSellPrice()), s.createdAt());
         }
     }
 

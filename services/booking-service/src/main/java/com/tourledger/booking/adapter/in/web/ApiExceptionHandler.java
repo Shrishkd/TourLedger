@@ -27,6 +27,11 @@ class ApiExceptionHandler extends ResponseEntityExceptionHandler {
         return problem(HttpStatus.NOT_FOUND, "not-found", e.getMessage());
     }
 
+    @ExceptionHandler(ForbiddenException.class)
+    ProblemDetail forbidden(ForbiddenException e) {
+        return problem(HttpStatus.FORBIDDEN, "forbidden", e.getMessage());
+    }
+
     @ExceptionHandler(DomainRuleViolation.class)
     ProblemDetail domainRule(DomainRuleViolation e) {
         return problem(HttpStatus.UNPROCESSABLE_ENTITY, "domain-rule-violation", e.getMessage());

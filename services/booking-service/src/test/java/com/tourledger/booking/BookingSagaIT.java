@@ -3,6 +3,7 @@ package com.tourledger.booking;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.tourledger.commands.payment.ChargeCustomer;
 import com.tourledger.commands.payment.RefundPayment;
+import com.tourledger.events.booking.BookingCancelled;
 import com.tourledger.events.booking.BookingConfirmed;
 import com.tourledger.events.booking.BookingFailed;
 import io.confluent.kafka.serializers.AbstractKafkaSchemaSerDeConfig;
@@ -25,6 +26,7 @@ import org.springframework.boot.test.web.client.TestRestTemplate;
 import org.springframework.context.annotation.Import;
 import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.test.context.DynamicPropertyRegistry;
@@ -441,6 +443,114 @@ class BookingSagaIT {
                 .isEqualTo(HttpStatus.BAD_REQUEST);
     }
 
+    // ------------------------------------------------------------------ Phase 5: customer cancellation
+
+    @Test
+    void customerCancellationRefundsTheQuoteReleasesEveryLineAndIsIdempotent() {
+        // hotel: free cancellation ended long ago (365 working days before service) -> 50% of 2000.00 is owed
+        String bookingId = requestBooking(null, "HTL-" + UUID.randomUUID(), "tok_visa", 365).getBody()
+                .get("bookingId").asText();
+        String sagaId = awaitStatus(bookingId, "CONFIRMED").at("/saga/sagaId").asText();
+
+        ResponseEntity<JsonNode> accepted = cancel(bookingId, "change of plans", null);
+        assertThat(accepted.getStatusCode()).isEqualTo(HttpStatus.ACCEPTED);
+        assertThat(accepted.getBody().at("/quote/supplierPenalty/amount").asText()).isEqualTo("1000.00");
+        assertThat(accepted.getBody().at("/quote/customerRefund/amount").asText()).isEqualTo("2900.00");
+
+        JsonNode cancelled = awaitStatus(bookingId, "CANCELLED");
+        assertThat(cancelled.at("/saga/status").asText()).isEqualTo("CANCELLED");
+        assertThat(cancelled.at("/payment/status").asText()).isEqualTo("REFUNDED");
+        assertThat(cancelled.at("/cancellation/reason").asText()).isEqualTo("change of plans");
+        assertThat(cancelled.get("lines")).allSatisfy(l -> assertThat(l.get("status").asText()).isEqualTo("RELEASED"));
+        // released with the SAME keys the lines were held with: the supplier knows exactly what to cancel
+        assertThat(releaseRequests(sagaId)).extracting(BookingSagaIT::decodedUrl)
+                .containsExactlyInAnyOrderElementsOf(StreamSupport.stream(cancelled.get("lines").spliterator(), false)
+                        .map(l -> "/api/v1/holds/" + sagaId + ":" + l.get("id").asText() + "/release").toList());
+
+        // a partial refund with its own key, then nothing more
+        assertThat(paymentCommands(bookingId)).extracting(c -> c.getSchema().getName())
+                .containsExactly("ChargeCustomer", "RefundPayment");
+        RefundPayment refund = (RefundPayment) paymentCommands(bookingId).getLast();
+        assertThat(refund.getIdempotencyKey()).isEqualTo(sagaId + ":cancel-refund");
+        assertThat(refund.getAmount().getAmountMinor()).isEqualTo(290_000L);
+
+        List<SpecificRecord> events = outboxEvents(bookingId);
+        assertThat(events).extracting(e -> e.getSchema().getName())
+                .containsExactly("BookingRequested", "BookingConfirmed", "BookingCancelled");
+        BookingCancelled event = (BookingCancelled) events.getLast();
+        assertThat(event.getCustomerRefund().getAmountMinor()).isEqualTo(290_000L);
+        assertThat(event.getSupplierPenalty().getAmountMinor()).isEqualTo(100_000L);
+        assertThat(event.getMetadata().getCorrelationId()).isEqualTo(sagaId);
+        assertThat(event.getLines()).extracting(l -> l.getSupplierId() + "=" + l.getCost().getAmountMinor() + "/"
+                        + l.getPenalty().getAmountMinor())
+                .containsExactlyInAnyOrder("HTL-PAR-001=200000/100000", "BUS-FR-42=80000/0", "GDE-BRU-7=25000/0");
+
+        // a retried request changes nothing
+        ResponseEntity<JsonNode> again = cancel(bookingId, "change of plans", null);
+        assertThat(again.getStatusCode()).isEqualTo(HttpStatus.ACCEPTED);
+        assertThat(again.getHeaders().getFirst("Idempotent-Replayed")).isEqualTo("true");
+        assertThat(paymentCommands(bookingId)).hasSize(2);
+    }
+
+    @Test
+    void onlyConfirmedBookingsCanBeCancelled() {
+        String bookingId = requestBooking(null, "HTL-" + UUID.randomUUID(), "tok_decline_do_not_honor")
+                .getBody().get("bookingId").asText();
+        awaitStatus(bookingId, "FAILED");
+
+        ResponseEntity<JsonNode> response = cancel(bookingId, "too late", null);
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+        assertThat(cancel(UUID.randomUUID().toString(), "x", null).getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
+    }
+
+    @Test
+    void cancellationWhoseReleaseKeepsFailingNeedsAttentionAndResumesAsACancellation() {
+        String bookingId = requestBooking(null, "HTL-" + UUID.randomUUID()).getBody().get("bookingId").asText();
+        String sagaId = awaitStatus(bookingId, "CONFIRMED").at("/saga/sagaId").asText();
+        supplier.stubFor(anyRelease().willReturn(aResponse().withStatus(503)));
+
+        cancel(bookingId, "illness", null);
+        // the refund completes on its own; the releases do not, so the saga ends up parked for a human
+        JsonNode parked = await().atMost(Duration.ofSeconds(20)).pollInterval(Duration.ofMillis(100))
+                .until(() -> rest.getForObject("/api/v1/bookings/{id}", JsonNode.class, bookingId),
+                        b -> "NEEDS_ATTENTION".equals(b.at("/saga/status").asText())
+                                && "REFUNDED".equals(b.at("/payment/status").asText()));
+        assertThat(parked.get("status").asText()).isEqualTo("CANCELLING");   // never CANCELLED while lines are held
+
+        supplier.resetAll();
+        healthySupplier();
+        assertThat(rest.postForEntity("/api/v1/admin/sagas/{id}/retry-compensation", null, JsonNode.class, sagaId)
+                .getBody().get("status").asText()).isEqualTo("CANCELLING");
+
+        assertThat(awaitStatus(bookingId, "CANCELLED").at("/saga/status").asText()).isEqualTo("CANCELLED");
+        assertThat(outboxEvents(bookingId).getLast()).isInstanceOf(BookingCancelled.class);
+    }
+
+    @Test
+    void customersOnlySeeAndCancelTheirOwnBookings() {
+        String bookingId = requestBooking(null, "HTL-" + UUID.randomUUID()).getBody().get("bookingId").asText();
+        awaitStatus(bookingId, "CONFIRMED");
+        HttpHeaders owner = identity("agency-42", "customer");
+        HttpHeaders stranger = identity("agency-7", "customer");
+        HttpHeaders ops = identity("alice", "ops,customer");
+
+        assertThat(get("/api/v1/bookings/" + bookingId, owner).getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(get("/api/v1/bookings/" + bookingId, stranger).getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
+        assertThat(get("/api/v1/bookings/" + bookingId, ops).getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(cancel(bookingId, "not mine", stranger).getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
+
+        // the list is scoped to the caller, whatever customerId the client asks for
+        assertThat(get("/api/v1/bookings?customerId=agency-42", stranger).getBody()).isEmpty();
+        assertThat(get("/api/v1/bookings", owner).getBody().findValuesAsText("id")).contains(bookingId);
+        assertThat(get("/api/v1/bookings?customerId=agency-42", ops).getBody().findValuesAsText("id")).contains(bookingId);
+
+        // a customer token cannot book in someone else's name
+        HttpHeaders asStranger = identity("agency-7", "customer");
+        ResponseEntity<JsonNode> forbidden = rest.exchange("/api/v1/bookings", HttpMethod.POST,
+                new HttpEntity<>(bookingBody("HTL-" + UUID.randomUUID(), "tok_visa", 3), asStranger), JsonNode.class);
+        assertThat(forbidden.getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+    }
+
     // ------------------------------------------------------------------ helpers
 
     private ResponseEntity<JsonNode> requestBooking(String idempotencyKey, String hotelProduct) {
@@ -448,19 +558,47 @@ class BookingSagaIT {
     }
 
     private ResponseEntity<JsonNode> requestBooking(String idempotencyKey, String hotelProduct, String token) {
-        Map<String, Object> body = Map.of(
-                "tourId", TOUR,
-                "customerId", "agency-42",
-                "paymentMethodToken", token,
-                "lines", List.of(
-                        line(PARIS, "HOTEL", "HTL-PAR-001", hotelProduct, "2027-05-03", 20, "100.00", "130.00", 3, 50),
-                        line(PARIS, "COACH", "BUS-FR-42", "COACH-49", "2027-05-04", 1, "800.00", "1000.00", 1, 100),
-                        line(BRUSSELS, "GUIDE", "GDE-BRU-7", "FULL-DAY-EN", "2027-05-07", 1, "250.00", "300.00", 2, 100)));
+        return requestBooking(idempotencyKey, hotelProduct, token, 3);
+    }
+
+    private ResponseEntity<JsonNode> requestBooking(String idempotencyKey, String hotelProduct, String token,
+                                                    int hotelFreeCancellationDays) {
         HttpHeaders headers = new HttpHeaders();
         if (idempotencyKey != null) {
             headers.set("Idempotency-Key", idempotencyKey);
         }
-        return rest.postForEntity("/api/v1/bookings", new HttpEntity<>(body, headers), JsonNode.class);
+        return rest.postForEntity("/api/v1/bookings",
+                new HttpEntity<>(bookingBody(hotelProduct, token, hotelFreeCancellationDays), headers), JsonNode.class);
+    }
+
+    private static Map<String, Object> bookingBody(String hotelProduct, String token, int hotelFreeDays) {
+        return Map.of(
+                "tourId", TOUR,
+                "customerId", "agency-42",
+                "paymentMethodToken", token,
+                "lines", List.of(
+                        line(PARIS, "HOTEL", "HTL-PAR-001", hotelProduct, "2027-05-03", 20, "100.00", "130.00",
+                                hotelFreeDays, 50),
+                        line(PARIS, "COACH", "BUS-FR-42", "COACH-49", "2027-05-04", 1, "800.00", "1000.00", 1, 100),
+                        line(BRUSSELS, "GUIDE", "GDE-BRU-7", "FULL-DAY-EN", "2027-05-07", 1, "250.00", "300.00", 2, 100)));
+    }
+
+    private ResponseEntity<JsonNode> cancel(String bookingId, String reason, HttpHeaders headers) {
+        return rest.exchange("/api/v1/bookings/{id}/cancellation", HttpMethod.POST,
+                new HttpEntity<>(Map.of("reason", reason), headers == null ? new HttpHeaders() : headers),
+                JsonNode.class, bookingId);
+    }
+
+    private ResponseEntity<JsonNode> get(String path, HttpHeaders headers) {
+        return rest.exchange(path, HttpMethod.GET, new HttpEntity<>(headers), JsonNode.class);
+    }
+
+    /** What the gateway sets after validating a JWT (ADR-0016). */
+    private static HttpHeaders identity(String customerId, String roles) {
+        HttpHeaders headers = new HttpHeaders();
+        headers.set("X-Customer-Id", customerId);
+        headers.set("X-User-Roles", roles);
+        return headers;
     }
 
     private static Map<String, Object> line(String segment, String type, String supplierId, String product,
