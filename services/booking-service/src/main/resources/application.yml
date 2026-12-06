@@ -37,8 +37,14 @@ tourledger:
     retry-max: 30s
     poll-batch: 50
     poll-interval: 1s
+    compensation-max-attempts: 20   # ~10 min of backoff, then NEEDS_ATTENTION (hold TTL is the last safety net)
     recovery:
       enabled: true
+  outbox:
+    booking-events-topic: tourledger.booking.events
+    schema-registry-url: ${SCHEMA_REGISTRY_URL:http://localhost:8081}
+    auto-register-schemas: true   # dev only; production: CI registers schemas, services only validate
+    retention: 7d
   # Working calendars of supplier countries: free-cancellation deadlines are counted in THEIR working days.
   calendars:
     FR:

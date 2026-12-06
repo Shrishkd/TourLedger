@@ -1,6 +1,7 @@
 package com.tourledger.booking.config;
 
 import com.tourledger.booking.adapter.out.calendar.CalendarProperties;
+import com.tourledger.booking.adapter.out.outbox.OutboxProperties;
 import com.tourledger.booking.adapter.out.supplier.SupplierClientProperties;
 import com.tourledger.booking.application.saga.SagaSettings;
 import io.swagger.v3.oas.models.OpenAPI;
@@ -16,7 +17,8 @@ import java.util.concurrent.Executors;
 
 @Configuration
 @EnableScheduling
-@EnableConfigurationProperties({SagaSettings.class, CalendarProperties.class, SupplierClientProperties.class})
+@EnableConfigurationProperties({SagaSettings.class, CalendarProperties.class, SupplierClientProperties.class,
+        OutboxProperties.class})
 class BookingConfig {
 
     /** Injected everywhere time matters (saga deadlines, leases) so tests can control it. */
