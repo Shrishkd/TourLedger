@@ -10,6 +10,8 @@
 #   Kafka UI        http://localhost:8090
 #   Postgres        localhost:5432   (override with POSTGRES_PORT)
 #   Redis           localhost:6379   (override with REDIS_PORT)
+#   Keycloak        http://localhost:8180  (admin/admin; realm "tourledger", users agency-42, agency-7, ops-alice)
+#   Mailpit         SMTP localhost:1025, inbox UI http://localhost:8025
 
 name: tourledger
 
@@ -196,6 +198,46 @@ services:
       interval: 5s
       timeout: 3s
       retries: 20
+
+  # ------------------------------------------------------------------ Keycloak (identity provider, Phase 5)
+  # Dev mode (H2 in the container, realm imported at start): enough for local runs. Production runs Keycloak with its
+  # own Postgres, TLS and `start --optimized`; see ADR-0016.
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.4
+    container_name: tourledger-keycloak
+    restart: unless-stopped
+    command: ["start-dev", "--import-realm"]
+    ports: ["${KEYCLOAK_PORT:-8180}:8080"]
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: admin
+      # Tokens must carry the SAME issuer whether they were fetched from the host or from another container,
+      # otherwise the gateway rejects them (iss mismatch).
+      KC_HOSTNAME: http://localhost:${KEYCLOAK_PORT:-8180}
+      KC_HEALTH_ENABLED: "true"
+    volumes:
+      - ./infra/keycloak/tourledger-realm.json:/opt/keycloak/data/import/tourledger-realm.json:ro
+    healthcheck:
+      # the image has no curl: a raw HTTP request over bash's /dev/tcp to the management port
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/localhost/9000 && printf 'GET /health/ready HTTP/1.0\r\n\r\n' >&3 && grep -q UP <&3"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
+  # ------------------------------------------------------------------ Mailpit (SMTP sink + inbox UI, Phase 5)
+  mailpit:
+    image: axllent/mailpit:v1.29
+    container_name: tourledger-mailpit
+    restart: unless-stopped
+    ports: ["1025:1025", "8025:8025"]
+    environment:
+      MP_MAX_MESSAGES: 5000
+    healthcheck:
+      test: ["CMD", "/mailpit", "readyz"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
 
   # ------------------------------------------------------------------ Kafka UI (dev convenience)
   kafka-ui:
