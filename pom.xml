@@ -22,6 +22,7 @@
         <module>libs/shared-kernel</module>
         <module>libs/event-schemas</module>
         <module>libs/messaging</module>
+        <module>libs/observability</module>
         <module>services/api-gateway</module>
         <module>services/booking-service</module>
         <module>services/supplier-service</module>
@@ -84,6 +85,11 @@
             <dependency>
                 <groupId>com.tourledger</groupId>
                 <artifactId>messaging</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.tourledger</groupId>
+                <artifactId>observability</artifactId>
                 <version>${project.version}</version>
             </dependency>
 
