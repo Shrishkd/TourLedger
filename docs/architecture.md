@@ -1,0 +1,309 @@
+# TourLedger: Architecture
+
+> **TourLedger: Zero-Loss Booking & Payments Core.** A group-tour booking platform where a booking reserves
+> many suppliers (hotels, coaches, guides, trains, restaurants, entrances...) at once and must **fully succeed
+> or be fully compensated**, while every cent paid in or out is recorded in a double-entry ledger.
+
+---
+
+## 1. Goals, guarantees and non-goals
+
+### The four guarantees this system is built to prove
+
+| # | Guarantee | Mechanism | Proven by (phase) |
+|---|-----------|-----------|-------------------|
+| **G1** | **No partial bookings.** A booking ends either with *every* supplier line confirmed or *no* supplier holding anything for it. | Orchestrated saga + compensations; `Booking` aggregate refuses to `fail()` while any line may still hold inventory. | Domain tests (1), saga ITs (2–3), chaos tests (7) |
+| **G2** | **No lost messages.** Anything committed is eventually published. | Transactional outbox + Debezium CDC; Kafka RF=3, `min.insync.replicas=2`, `acks=all`. | Chaos: kill service / broker / Connect mid-saga (7) |
+| **G3** | **No duplicated side effects.** No double charge, no double hold, no double ledger posting. | Idempotency keys on every side-effecting hop; `processed_event` table on every consumer. | Redelivery + retry tests (3–4), chaos (7) |
+| **G4** | **Money always balances.** | Double-entry journal (each entry sums to zero) + daily reconciliation against payment records. | Ledger property tests (4), reconciliation report (4/7) |
+
+### Non-functional targets (verified in Phase 7, numbers go in the README)
+
+| Metric | Target (laptop, docker compose) |
+|---|---|
+| Booking requests accepted | ≥ 1,000 req/s sustained |
+| p99 accept latency (`POST /bookings` → `202`) | < 150 ms at 1,000 req/s |
+| p99 saga completion (request → `CONFIRMED`) | < 2 s with suppliers at 50–200 ms latency |
+| Lost / duplicated bookings or charges under chaos | **0** (asserted by an invariant checker, not eyeballed) |
+| RPO for acknowledged requests | 0 |
+| Recovery after a single service crash | < 60 s, saga resumes where it stopped |
+
+### Non-goals
+- Real supplier integrations, real PSP, FX conversion, tax, multi-tenant billing.
+- A UI. The API (OpenAPI) is the product surface.
+- Revenue recognition at departure date (simplified to confirmation date; see domain model).
+
+---
+
+## 2. System context
+
+```mermaid
+flowchart LR
+    agent([Travel agent / customer app])
+    ops([Finance & ops])
+
+    subgraph TourLedger
+        gw[api-gateway<br/>routing · JWT · rate limit]
+        bs[booking-service<br/>tours · bookings · SAGA orchestrator]
+        ss[supplier-service<br/>mock suppliers · inventory · holds]
+        ps[payment-service<br/>charges · refunds · idempotency]
+        ls[ledger-service<br/>double-entry · payouts · reconciliation]
+        ns[notification-service<br/>email / SMS stubs]
+    end
+
+    kc[(Keycloak)]
+    redis[(Redis)]
+    kafka{{Kafka x3 · KRaft}}
+    sr[(Schema Registry)]
+    dbz[Kafka Connect<br/>Debezium]
+
+    agent -->|HTTPS + JWT| gw
+    ops -->|reports| gw
+    gw -.->|validate token| kc
+    gw -.->|token buckets| redis
+    gw --> bs
+    gw --> ps
+    gw --> ls
+
+    bs -->|sync HTTP<br/>timeout · circuit breaker · retry| ss
+
+    bs -->|outbox rows| dbz
+    ps -->|outbox rows| dbz
+    ls -->|outbox rows| dbz
+    dbz -->|publish| kafka
+
+    kafka -->|payment.commands| ps
+    kafka -->|payment.events| bs
+    kafka -->|booking / payment events| ls
+    kafka -->|booking / payment / ledger events| ns
+    kafka -.->|schemas| sr
+```
+
+## 3. Services and data ownership
+
+| Service | Responsibility | Owns (database) | Inbound | Outbound |
+|---|---|---|---|---|
+| **api-gateway** | Single entry point, JWT validation (Keycloak), Redis token-bucket rate limiting, correlation-id | none (Redis for counters) | HTTPS | HTTP to services |
+| **booking-service** | Tours, booking API, **saga orchestrator**, cancellation quotes | `booking_db`: tours, bookings, booking_lines, saga_instance, outbox, processed_event | REST, `payment.events` | HTTP → supplier-service; outbox → `booking.events`, `payment.commands` |
+| **supplier-service** | Simulates 10 supplier types: inventory/allotments, holds with TTL, confirmations; configurable latency and failure rate | `supplier_db`: inventory (`@Version`), holds, idempotency | REST (hold / confirm / release) | none |
+| **payment-service** | Customer charges & refunds; **Idempotency-Key** on API and commands | `payment_db`: payments, idempotency_record, outbox, processed_event | REST, `payment.commands` | outbox → `payment.events` |
+| **ledger-service** | Double-entry journal, supplier payouts on working days, daily reconciliation | `ledger_db`: accounts, journal_entry, posting, payout, outbox, processed_event | `booking.events`, `payment.events` | outbox → `ledger.events` |
+| **notification-service** | Email/SMS stubs, one notification per event | `notification_db`: notification_log (dedupe) | `booking.events`, `payment.events`, `ledger.events` | (stub senders) |
+
+**Rule:** no service reads another service's database. Data crosses boundaries only as API calls or events.
+(See [ADR-0004](adr/0004-database-per-service.md).)
+
+---
+
+## 4. How services talk, and why
+
+| Interaction | Style | Why this style |
+|---|---|---|
+| Client → booking | **Async request**: `POST /bookings` → `202 Accepted` + `Location`, then poll `GET /bookings/{id}` (or receive a notification) | A booking touches 3–60 slow external suppliers. Holding an HTTP connection open for that is fragile and kills throughput. Accepting durably and processing asynchronously is how real booking engines work. |
+| booking → supplier-service | **Sync HTTP** + Resilience4j (timeout, circuit breaker, bounded retry, bulkhead) + idempotency key per step | Real supplier APIs (hotel channel managers, coach operators) are synchronous request/response. This is where circuit breakers make sense. |
+| booking → payment | **Async command** over Kafka (`ChargeCustomer`, `RefundPayment`) via outbox | Payment is ours. Going through the outbox means the command is never lost even if payment-service is down; it simply runs when it comes back. |
+| payment → booking | **Async reply event** (`PaymentCaptured` / `PaymentFailed`) | Saga reply channel; consumed idempotently. |
+| booking/payment → ledger, notification | **Domain events** (pub/sub) | Downstream services react to facts; the producer doesn't know or care who listens. |
+
+Details and trade-offs: [ADR-0007](adr/0007-saga-step-transports.md).
+
+---
+
+## 5. The booking saga
+
+### 5.1 Happy path (final shape, after Phase 4)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant B as booking-service
+    participant BDB as booking_db
+    participant S as supplier-service
+    participant K as Kafka (via Debezium)
+    participant P as payment-service
+    participant L as ledger-service
+
+    C->>B: POST /bookings (Idempotency-Key)
+    B->>BDB: TX { booking PENDING, saga STARTED, outbox BookingRequested }
+    B-->>C: 202 Accepted, Location: /bookings/{id}
+
+    par one hold per supplier line (parallel, virtual threads)
+        B->>S: POST /holds  key=sagaId:lineId:hold
+        S-->>B: 201 HELD (expires in 15 min)
+    end
+    B->>BDB: TX { lines HELD, saga CHARGING, outbox ChargeCustomer }
+    BDB--)K: payment.commands
+    K--)P: ChargeCustomer (key=sagaId:charge)
+    P->>P: TX { payment CAPTURED, processed_event, outbox PaymentCaptured }
+    P--)K: payment.events
+    K--)B: PaymentCaptured
+    B->>S: POST /holds/{id}/confirm  key=sagaId:lineId:confirm
+    S-->>B: 200 CONFIRMED, supplierRef
+    B->>BDB: TX { booking CONFIRMED, saga COMPLETED, outbox BookingConfirmed }
+    BDB--)K: booking.events
+    K--)L: PaymentCaptured, BookingConfirmed → balanced journal entries
+```
+
+Phase 2 implements the saga without the payment step (hold → confirm). Phase 4 inserts the charge step.
+Steps are data (an ordered list), so inserting one doesn't rewrite the orchestrator.
+
+### 5.2 Compensation: one supplier says no
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant B as booking-service
+    participant S as supplier-service
+    participant BDB as booking_db
+
+    B->>S: hold hotel  → HELD
+    B->>S: hold coach  → (timeout: outcome UNKNOWN)
+    B->>S: hold guide  → 409 SOLD_OUT (definitive)
+    B->>BDB: TX { guide REJECTED, saga COMPENSATING }
+    Note over B: The coach hold is HOLD_REQUESTED, not failed.<br/>It may exist at the supplier, so it must be released too.
+    B->>S: release hotel (idempotent)  → RELEASED
+    B->>S: release coach (idempotent; supplier answers "nothing to release" or releases it)
+    B->>BDB: TX { lines RELEASED, booking FAILED, saga COMPENSATED, outbox BookingFailed }
+```
+
+### 5.3 Saga state machine (technical state, separate from booking status)
+
+```mermaid
+stateDiagram-v2
+    [*] --> STARTED
+    STARTED --> RESERVING
+    RESERVING --> CHARGING: all lines HELD
+    RESERVING --> COMPENSATING: a line REJECTED / deadline exceeded
+    CHARGING --> CONFIRMING: PaymentCaptured
+    CHARGING --> COMPENSATING: PaymentFailed
+    CONFIRMING --> COMPLETED: all lines CONFIRMED
+    CONFIRMING --> COMPENSATING: confirm definitively rejected (adds RefundPayment)
+    COMPENSATING --> COMPENSATED: every line RELEASED / REJECTED, refund done
+    COMPENSATING --> NEEDS_ATTENTION: compensation retries exhausted (alert a human)
+    COMPLETED --> [*]
+    COMPENSATED --> [*]
+```
+
+### 5.4 How the saga survives crashes
+
+- Every step is **"record intent → call → record outcome"**, each record in its own short DB transaction.
+- A step's idempotency key is **deterministic** (`sagaId:lineId:hold`). Re-running a step after a crash sends the same
+  key, and the supplier returns the original result instead of holding twice.
+- A **saga recovery worker** picks sagas whose `next_attempt_at` has passed with
+  `SELECT ... FOR UPDATE SKIP LOCKED`, so many booking-service instances can share the work without double-processing.
+- Supplier holds have a **TTL** (e.g. 15 min). If everything else fails, the supplier expires the hold itself.
+  That is the safety net, not the plan.
+- Concurrent updates to one booking are rejected by **optimistic locking** (`@Version`): the loser re-reads and re-decides.
+
+Full reasoning: [ADR-0001](adr/0001-orchestrated-saga.md).
+
+---
+
+## 6. Delivery semantics, hop by hop
+
+"Exactly-once" across a network of independent services does not exist as a transport property. What we build is
+**effectively-once side effects**: at-least-once delivery plus idempotent processing at every hop.
+
+| Hop | Mechanism | Guarantee |
+|---|---|---|
+| Client → booking DB | One ACID transaction; optional `Idempotency-Key` on `POST /bookings` | Exactly-once acceptance |
+| Service DB → Kafka | Transactional outbox, Debezium reads the WAL | At-least-once (duplicates possible on connector restart) |
+| Debezium → broker | Idempotent producer, `acks=all`, RF 3 / min ISR 2 | No loss of acknowledged writes, no broker-level duplicates |
+| Kafka → consumer side effect | `processed_event(event_id)` insert **in the same DB transaction** as the side effect, offset committed after | Effectively-once |
+| booking → supplier HTTP | Deterministic idempotency key per step + bounded retries | Effectively-once |
+| payment → PSP | Idempotency key forwarded to the PSP | Effectively-once (no double charge) |
+| Poison message | Retry topics with exponential backoff → DLT → replay tool | Nothing dropped silently |
+
+**Where Kafka's own exactly-once (transactions) is used:** only where a component *reads from Kafka and writes to
+Kafka* without a database in between (e.g. the DLT replay tool), plus `isolation.level=read_committed` on consumers.
+Kafka Connect's exactly-once source support (KIP-618) is evaluated in Phase 3 as an optimisation. Correctness never
+depends on it, because consumers are idempotent anyway. See [ADR-0009](adr/0009-delivery-semantics.md).
+
+---
+
+## 7. Failure matrix
+
+| Failure | What happens | Why nothing is lost or duplicated |
+|---|---|---|
+| booking-service crashes **after** commit, before event published | Debezium publishes the outbox row from the WAL when it next reads it | Event was committed atomically with the state change (G2) |
+| booking-service crashes **mid-step** (hold sent, result not stored) | Line stays `HOLD_REQUESTED`; recovery worker re-runs the step with the same key | Supplier dedupes by key and returns the existing hold (G3) |
+| Supplier **timeout** / response lost | Treated as *unknown*, never as failure. Retried with the same key; if retries run out, compensated with a release | A timeout never becomes a phantom booking (G1) |
+| Supplier **down** (circuit open) | Fail fast; saga backs off and retries within its deadline, then compensates | Holds released, customer gets `BookingFailed: SUPPLIER_UNAVAILABLE` |
+| Two customers race for the **last room** | Optimistic lock on the inventory row: one wins, the other retries and gets `SOLD_OUT` | No overbooking |
+| **1 Kafka broker** dies | Partitions fail over to in-sync replicas; producers and consumers continue | RF 3 / min ISR 2: every acked write is on ≥ 2 brokers |
+| **2 Kafka brokers** die | Writes are refused (`NotEnoughReplicas`); outbox rows wait in Postgres | Durability over availability (a deliberate CP choice). Publishing resumes automatically |
+| **Debezium/Connect** down | WAL accumulates behind the replication slot; resumes from the last committed LSN | At-least-once; duplicates absorbed by idempotent consumers. `max_slot_wal_keep_size` caps disk use |
+| Consumer crashes after side effect, before offset commit | Message redelivered | `processed_event` insert was in the same TX as the side effect, so the duplicate is skipped |
+| **Poison message** | Retries with backoff, then DLT; alert fires | Replayed after fix; never silently dropped |
+| PSP **timeout** on charge | Payment `UNKNOWN`; status queried by idempotency key; never re-charged with a new key | No double charge (G3) |
+| Postgres down | Service readiness fails → gateway returns 503; nothing is acknowledged that wasn't persisted | RPO 0 for acknowledged requests |
+
+Phase 7 turns each row into an automated chaos test.
+
+---
+
+## 8. Scaling model
+
+- **Stateless services**: scale horizontally; all state is in Postgres/Kafka/Redis.
+- **Kafka partitions = unit of consumer parallelism**: 12 partitions per business topic → up to 12 consumers per group.
+  Key = `bookingId` gives per-booking ordering, which is all the saga needs.
+- **Saga workers** coordinate through the database (`FOR UPDATE SKIP LOCKED`), so there is no leader election to run.
+- **Virtual threads** (Java 21) make the many blocking supplier calls cheap without reactive code in the business logic.
+  The gateway is reactive (Netty) because a pure I/O proxy is the textbook case for it.
+- **Bulkheads** per supplier type, so a slow coach operator cannot exhaust the threads used for hotels.
+
+---
+
+## 9. Observability (Phase 6)
+
+- **Traces**: OpenTelemetry Java agent → OTel Collector → Tempo. Trace context crosses the async hop by storing
+  `traceparent` in the outbox row; Debezium copies it into a Kafka header; the consumer continues the same trace.
+  **One trace = one booking across every service.**
+- **Metrics**: Micrometer → Prometheus. Business metrics: `saga_started_total`, `saga_completed_total{outcome}`,
+  `saga_duration_seconds`, `compensation_total{reason}`, `supplier_call_duration_seconds{type}`,
+  `ledger_trial_balance_minor` (must always be 0), consumer lag.
+- **Logs**: JSON, with `traceId`, `bookingId`, `sagaId` in MDC.
+- **Grafana**: throughput, p99 latency, saga success vs compensation rate, consumer lag, circuit breaker state.
+
+---
+
+## 10. Repository layout
+
+```
+TourLedger/
+├── compose.yaml                 # local platform: docker compose up -d
+├── pom.xml                      # Maven parent (Java 21, Spring Boot 3.5, Spring Cloud 2025.0)
+├── libs/
+│   ├── shared-kernel/           # Money, WorkingDayCalendar (zero dependencies)
+│   └── event-schemas/           # Avro schemas = the event catalogue as code
+├── services/
+│   ├── api-gateway/
+│   ├── booking-service/         # domain / application(ports, services, saga) / adapter(in, out)
+│   ├── supplier-service/
+│   ├── payment-service/
+│   ├── ledger-service/
+│   └── notification-service/
+├── infra/
+│   ├── kafka/create-topics.sh
+│   ├── postgres/init/           # one database + role per service
+│   └── debezium/                # outbox connector configs + registration script
+└── docs/
+    ├── architecture.md          # this file
+    ├── domain-model.md
+    ├── event-catalogue.md
+    └── adr/                     # architecture decision records
+```
+
+## 11. Roadmap
+
+| Phase | Scope | Status |
+|---|---|---|
+| 1 | Architecture, domain model, event catalogue, repo skeleton, local infra | ✅ |
+| 2 | booking-service + supplier-service, saga happy path | ⏳ |
+| 3 | Compensation, outbox + Debezium, idempotent consumers, retries, DLT + replay | ⏳ |
+| 4 | payment-service + ledger-service, double-entry, reconciliation | ⏳ |
+| 5 | Gateway, Keycloak JWT, Redis rate limiting, notification-service | ⏳ |
+| 6 | OpenTelemetry, Prometheus, Grafana, Tempo dashboards | ⏳ |
+| 7 | k6 load tests, chaos tests, results report | ⏳ |
+| 8 | Kubernetes + Helm, GitHub Actions CI/CD, final README | ⏳ |
