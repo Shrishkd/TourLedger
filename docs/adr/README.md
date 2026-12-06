@@ -12,10 +12,12 @@ ADRs are immutable once accepted; a changed decision gets a new ADR that superse
 | [0004](0004-database-per-service.md) | Database per service (one Postgres server locally) | Accepted |
 | [0005](0005-hexagonal-architecture.md) | Hexagonal architecture, enforced by ArchUnit; minimal shared kernel | Accepted |
 | [0006](0006-kafka-topology.md) | Kafka topology: KRaft x3, RF 3 / min ISR 2, key = bookingId | Accepted |
-| [0007](0007-saga-step-transports.md) | Sync HTTP to suppliers, async Kafka to payments, 202-Accepted API | Accepted |
+| [0007](0007-saga-step-transports.md) | Sync HTTP to suppliers, async Kafka to payments, 202-Accepted API | Accepted (payment step detailed in 0014) |
 | [0008](0008-money-as-minor-units.md) | Money as `long` minor units; one currency per booking | Accepted |
 | [0009](0009-delivery-semantics.md) | At-least-once + idempotency everywhere ("effectively once") | Accepted (retries/DLT refined by 0013) |
 | [0010](0010-plain-jdbc-over-jpa.md) | Plain JDBC (JdbcClient) + explicit optimistic locking instead of JPA | Accepted |
 | [0011](0011-saga-execution-and-resilience.md) | Saga execution: leases + SKIP LOCKED, version fencing, unknown outcomes, layered retries | Accepted |
 | [0012](0012-compensation-semantics.md) | Compensation: release all that may hold, FAILED only when done, bounded retries then NEEDS_ATTENTION | Accepted |
 | [0013](0013-consumer-retries-dlt-and-replay.md) | Consumers: shared idempotency lib, non-blocking retry topics, dead letters in a table, replay API | Accepted |
+| [0014](0014-payment-step-and-unknown-outcomes.md) | Payment step: async charge, no deadline while money may move, unknown PSP outcomes resolved by lookup, blocking retries for ordered replies | Accepted |
+| [0015](0015-double-entry-ledger.md) | Double-entry ledger: append-only, DB-enforced balance, business keys, daily reconciliation, payouts on supplier working days | Accepted |
