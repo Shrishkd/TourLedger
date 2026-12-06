@@ -1,0 +1,217 @@
+# TourLedger local platform.  One command:   docker compose up -d
+#
+# Phase 1: infrastructure only (Kafka x3 KRaft, Schema Registry, Debezium/Kafka Connect, Postgres, Redis, Kafka UI).
+# Later phases add the services (profile "apps") and observability (profile "observability").
+#
+# Host ports
+#   Kafka           localhost:19092, 29092, 39092   (bootstrap with any of them)
+#   Schema Registry http://localhost:8081
+#   Kafka Connect   http://localhost:8083
+#   Kafka UI        http://localhost:8090
+#   Postgres        localhost:5432   (override with POSTGRES_PORT)
+#   Redis           localhost:6379   (override with REDIS_PORT)
+
+name: tourledger
+
+x-kafka-broker: &kafka-broker
+  image: apache/kafka:4.3.2
+  restart: unless-stopped
+  healthcheck:
+    test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null 2>&1"]
+    interval: 10s
+    timeout: 10s
+    retries: 12
+    start_period: 20s
+
+x-kafka-env: &kafka-env
+  CLUSTER_ID: 1hRylx_Bcav9GuxwPdx6xg
+  # Combined mode (broker + controller in one JVM) keeps the laptop footprint sane.
+  # Production would run 3 dedicated controllers; see ADR-0006.
+  KAFKA_PROCESS_ROLES: broker,controller
+  KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka-1:9093,2@kafka-2:9093,3@kafka-3:9093
+  KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+  KAFKA_LISTENERS: INTERNAL://:9092,CONTROLLER://:9093,EXTERNAL://:9094
+  KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT,EXTERNAL:PLAINTEXT
+  KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+  KAFKA_LOG_DIRS: /tmp/kraft-combined-logs
+  # Durability: a write is acknowledged only when 2 of 3 replicas have it, so losing one broker loses nothing.
+  KAFKA_DEFAULT_REPLICATION_FACTOR: 3
+  KAFKA_MIN_INSYNC_REPLICAS: 2
+  KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
+  KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
+  KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
+  KAFKA_UNCLEAN_LEADER_ELECTION_ENABLE: "false"
+  # Topics are created explicitly (infra/kafka/create-topics.sh), never by a typo in a producer.
+  KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+  KAFKA_NUM_PARTITIONS: 12
+  KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+  KAFKA_HEAP_OPTS: "-Xms512m -Xmx512m"
+
+services:
+
+  # ------------------------------------------------------------------ Kafka (KRaft, 3 nodes)
+  kafka-1:
+    <<: *kafka-broker
+    hostname: kafka-1
+    container_name: tourledger-kafka-1
+    ports: ["19092:9094"]
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 1
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-1:9092,EXTERNAL://localhost:19092
+
+  kafka-2:
+    <<: *kafka-broker
+    hostname: kafka-2
+    container_name: tourledger-kafka-2
+    ports: ["29092:9094"]
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 2
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-2:9092,EXTERNAL://localhost:29092
+
+  kafka-3:
+    <<: *kafka-broker
+    hostname: kafka-3
+    container_name: tourledger-kafka-3
+    ports: ["39092:9094"]
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 3
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-3:9092,EXTERNAL://localhost:39092
+
+  # One-shot job: creates the business topics idempotently, then exits 0.
+  kafka-init:
+    image: apache/kafka:4.3.2
+    container_name: tourledger-kafka-init
+    restart: "no"
+    entrypoint: ["/bin/bash", "/scripts/create-topics.sh"]
+    environment:
+      BOOTSTRAP_SERVERS: kafka-1:9092,kafka-2:9092,kafka-3:9092
+    volumes:
+      - ./infra/kafka:/scripts:ro
+    depends_on:
+      kafka-1: { condition: service_healthy }
+      kafka-2: { condition: service_healthy }
+      kafka-3: { condition: service_healthy }
+
+  # ------------------------------------------------------------------ Schema Registry
+  schema-registry:
+    image: confluentinc/cp-schema-registry:8.3.3
+    container_name: tourledger-schema-registry
+    restart: unless-stopped
+    ports: ["8081:8081"]
+    environment:
+      SCHEMA_REGISTRY_HOST_NAME: schema-registry
+      SCHEMA_REGISTRY_LISTENERS: http://0.0.0.0:8081
+      SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS: PLAINTEXT://kafka-1:9092,PLAINTEXT://kafka-2:9092,PLAINTEXT://kafka-3:9092
+      SCHEMA_REGISTRY_KAFKASTORE_TOPIC_REPLICATION_FACTOR: 3
+      # FULL_TRANSITIVE: every new version must be readable by, and able to read, ALL previous versions.
+      # Producers and consumers can then be deployed in any order. See ADR-0003.
+      SCHEMA_REGISTRY_SCHEMA_COMPATIBILITY_LEVEL: full_transitive
+      SCHEMA_REGISTRY_HEAP_OPTS: "-Xms256m -Xmx512m"
+    healthcheck:
+      # The 8.x image ships without curl/wget: speak HTTP over bash's /dev/tcp instead.
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/localhost/8081 && printf 'GET /subjects HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q ' 200 ' <&3"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    depends_on:
+      kafka-init: { condition: service_completed_successfully }
+
+  # ------------------------------------------------------------------ Kafka Connect + Debezium (CDC for outboxes)
+  kafka-connect:
+    image: quay.io/debezium/connect:3.7.1.Final
+    container_name: tourledger-kafka-connect
+    restart: unless-stopped
+    ports: ["8083:8083"]
+    environment:
+      BOOTSTRAP_SERVERS: kafka-1:9092,kafka-2:9092,kafka-3:9092
+      GROUP_ID: tourledger-connect
+      CONFIG_STORAGE_TOPIC: _connect-configs
+      OFFSET_STORAGE_TOPIC: _connect-offsets
+      STATUS_STORAGE_TOPIC: _connect-status
+      CONNECT_CONFIG_STORAGE_REPLICATION_FACTOR: 3
+      CONNECT_OFFSET_STORAGE_REPLICATION_FACTOR: 3
+      CONNECT_STATUS_STORAGE_REPLICATION_FACTOR: 3
+      # Outbox payloads are already Avro (Confluent wire format) bytes written by the service,
+      # so Connect passes them through untouched. See ADR-0002 / ADR-0003.
+      KEY_CONVERTER: org.apache.kafka.connect.storage.StringConverter
+      VALUE_CONVERTER: io.debezium.converters.BinaryDataConverter
+      HEAP_OPTS: "-Xms256m -Xmx768m"
+    # Connectors are registered over REST by infra/debezium/register-connectors.sh (Phase 3).
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://localhost:8083/connectors"]
+      interval: 10s
+      timeout: 5s
+      retries: 18
+      start_period: 30s
+    depends_on:
+      kafka-init: { condition: service_completed_successfully }
+      postgres: { condition: service_healthy }
+
+  # ------------------------------------------------------------------ PostgreSQL (one database per service)
+  postgres:
+    image: postgres:17.12-alpine
+    container_name: tourledger-postgres
+    restart: unless-stopped
+    ports: ["${POSTGRES_PORT:-5432}:5432"]
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    command:
+      - postgres
+      - -c
+      - wal_level=logical              # required by Debezium (logical decoding via pgoutput)
+      - -c
+      - max_wal_senders=10
+      - -c
+      - max_replication_slots=10
+      - -c
+      - max_slot_wal_keep_size=2048    # MB. Protects the disk if Debezium is down for long; see ADR-0002
+      - -c
+      - max_connections=300
+      - -c
+      - shared_buffers=256MB
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./infra/postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  # ------------------------------------------------------------------ Redis (gateway rate limiting, caches)
+  redis:
+    image: redis:8.6-alpine
+    container_name: tourledger-redis
+    restart: unless-stopped
+    ports: ["${REDIS_PORT:-6379}:6379"]
+    # Rate-limit buckets are ephemeral by nature: no persistence, bounded memory, evict keys that have a TTL.
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "256mb", "--maxmemory-policy", "volatile-lru"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  # ------------------------------------------------------------------ Kafka UI (dev convenience)
+  kafka-ui:
+    image: kafbat/kafka-ui:v1.5.1
+    container_name: tourledger-kafka-ui
+    restart: unless-stopped
+    ports: ["8090:8080"]
+    environment:
+      KAFKA_CLUSTERS_0_NAME: tourledger-local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka-1:9092,kafka-2:9092,kafka-3:9092
+      KAFKA_CLUSTERS_0_SCHEMAREGISTRY: http://schema-registry:8081
+      KAFKA_CLUSTERS_0_KAFKACONNECT_0_NAME: debezium
+      KAFKA_CLUSTERS_0_KAFKACONNECT_0_ADDRESS: http://kafka-connect:8083
+    depends_on:
+      schema-registry: { condition: service_healthy }
+      kafka-connect: { condition: service_healthy }
+
+volumes:
+  postgres-data:
