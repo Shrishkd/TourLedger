@@ -1,0 +1,222 @@
+package com.tourledger.booking.domain.model;
+
+import com.tourledger.booking.domain.model.Ids.BookingId;
+import com.tourledger.booking.domain.model.Ids.CustomerId;
+import com.tourledger.booking.domain.model.Ids.SegmentId;
+import com.tourledger.kernel.money.Money;
+import org.junit.jupiter.api.Nested;
+import org.junit.jupiter.api.Test;
+
+import java.time.LocalDate;
+import java.util.List;
+
+import static com.tourledger.booking.domain.model.BookingFixtures.CALENDARS;
+import static com.tourledger.booking.domain.model.BookingFixtures.TOUR;
+import static com.tourledger.booking.domain.model.BookingFixtures.coachParis;
+import static com.tourledger.booking.domain.model.BookingFixtures.guideBrussels;
+import static com.tourledger.booking.domain.model.BookingFixtures.hotelParis;
+import static com.tourledger.booking.domain.model.BookingFixtures.newBooking;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class BookingTest {
+
+    @Nested
+    class Creation {
+
+        @Test
+        void startsPendingWithAllLinesPendingAndCorrectTotals() {
+            Booking booking = newBooking();
+
+            assertThat(booking.status()).isEqualTo(BookingStatus.PENDING);
+            assertThat(booking.lines()).extracting(BookingLine::status).containsOnly(LineStatus.PENDING);
+            assertThat(booking.totalCost()).isEqualTo(Money.of("3050.00", "EUR"));      // 2000 + 800 + 250
+            assertThat(booking.totalSellPrice()).isEqualTo(Money.of("3900.00", "EUR")); // 2600 + 1000 + 300
+            assertThat(booking.lines()).extracting(BookingLine::supplierCountry).containsExactly("FR", "FR", "BE");
+        }
+
+        @Test
+        void rejectsLineForSegmentNotInTour() {
+            LineRequest foreign = new LineRequest(SegmentId.newId(), SupplierType.HOTEL, "H", "P",
+                    BookingFixtures.MON_3_MAY, 1, Money.of("1", "EUR"), Money.of("1", "EUR"), CancellationPolicy.nonRefundable());
+
+            assertThatThrownBy(() -> Booking.request(BookingId.newId(), TOUR, new CustomerId("c"), List.of(foreign)))
+                    .isInstanceOf(DomainRuleViolation.class).hasMessageContaining("not part of tour");
+        }
+
+        @Test
+        void rejectsServiceDateOutsideItsSegment() {
+            LineRequest guideInParisOnBrusselsDay = new LineRequest(BookingFixtures.PARIS, SupplierType.GUIDE, "G", "P",
+                    BookingFixtures.FRI_7_MAY, 1, Money.of("1", "EUR"), Money.of("1", "EUR"), CancellationPolicy.nonRefundable());
+
+            assertThatThrownBy(() -> Booking.request(BookingId.newId(), TOUR, new CustomerId("c"), List.of(guideInParisOnBrusselsDay)))
+                    .isInstanceOf(DomainRuleViolation.class).hasMessageContaining("outside segment Paris");
+        }
+
+        @Test
+        void rejectsMixedCurrencies() {
+            LineRequest chf = new LineRequest(BookingFixtures.PARIS, SupplierType.ENTRANCE, "LOUVRE", "ADULT",
+                    BookingFixtures.TUE_4_MAY, 20, Money.of("20", "CHF"), Money.of("25", "CHF"), CancellationPolicy.nonRefundable());
+
+            assertThatThrownBy(() -> Booking.request(BookingId.newId(), TOUR, new CustomerId("c"), List.of(hotelParis(), chf)))
+                    .isInstanceOf(DomainRuleViolation.class).hasMessageContaining("currency");
+        }
+
+        @Test
+        void rejectsEmptyBooking() {
+            assertThatThrownBy(() -> Booking.request(BookingId.newId(), TOUR, new CustomerId("c"), List.of()))
+                    .isInstanceOf(DomainRuleViolation.class);
+        }
+    }
+
+    @Nested
+    class HappyPath {
+
+        @Test
+        void allLinesHeldThenConfirmedConfirmsTheBooking() {
+            Booking booking = newBooking();
+
+            booking.lines().forEach(l -> booking.markHoldRequested(l.id()));
+            booking.lines().forEach(l -> booking.markHoldSucceeded(l.id(), "HOLD-" + l.supplierId()));
+            assertThat(booking.allLinesHeld()).isTrue();
+
+            booking.lines().forEach(l -> booking.markLineConfirmed(l.id(), "CONF-" + l.supplierId()));
+            booking.confirm();
+
+            assertThat(booking.status()).isEqualTo(BookingStatus.CONFIRMED);
+            assertThat(booking.lines()).extracting(BookingLine::supplierReference)
+                    .containsExactly("CONF-HTL-PAR-001", "CONF-BUS-FR-42", "CONF-GDE-BRU-7");
+        }
+
+        @Test
+        void cannotConfirmWhileAnyLineIsNotConfirmed() {
+            Booking booking = newBooking();
+            BookingLine first = booking.lines().getFirst();
+            booking.markHoldRequested(first.id());
+            booking.markHoldSucceeded(first.id(), "H1");
+            booking.markLineConfirmed(first.id(), "C1");
+
+            assertThatThrownBy(booking::confirm)
+                    .isInstanceOf(DomainRuleViolation.class)
+                    .hasMessageContaining("not every supplier line is confirmed");
+            assertThat(booking.status()).isEqualTo(BookingStatus.PENDING);
+        }
+
+        @Test
+        void cannotConfirmALineThatWasNeverHeld() {
+            Booking booking = newBooking();
+            var lineId = booking.lines().getFirst().id();
+
+            assertThatThrownBy(() -> booking.markLineConfirmed(lineId, "C1"))
+                    .isInstanceOf(IllegalStateTransitionException.class)
+                    .hasMessageContaining("PENDING to CONFIRMED");
+        }
+    }
+
+    @Nested
+    class NoPartialBookings {
+
+        @Test
+        void bookingCannotFailWhileATimedOutHoldIsUncompensated() {
+            Booking booking = newBooking();
+            BookingLine hotel = booking.lines().get(0);
+            BookingLine coach = booking.lines().get(1);
+
+            booking.markHoldRequested(hotel.id());          // call timed out: outcome unknown
+            booking.markHoldRequested(coach.id());
+            booking.markHoldRejected(coach.id(), "SOLD_OUT"); // definitive no
+
+            assertThat(booking.linesRequiringCompensation()).extracting(BookingLine::id).containsExactly(hotel.id());
+            assertThatThrownBy(() -> booking.fail("coach sold out"))
+                    .isInstanceOf(DomainRuleViolation.class)
+                    .hasMessageContaining("still need compensation");
+
+            booking.markLineReleased(hotel.id());             // compensation: release, idempotent at supplier
+            booking.fail("coach sold out");
+
+            assertThat(booking.status()).isEqualTo(BookingStatus.FAILED);
+            assertThat(booking.failureReason()).contains("coach sold out");
+        }
+
+        @Test
+        void confirmedLinesMustAlsoBeReleasedBeforeFailing() {
+            Booking booking = newBooking();
+            BookingLine hotel = booking.lines().getFirst();
+            booking.markHoldRequested(hotel.id());
+            booking.markHoldSucceeded(hotel.id(), "H");
+            booking.markLineConfirmed(hotel.id(), "C");
+
+            assertThatThrownBy(() -> booking.fail("payment declined")).isInstanceOf(DomainRuleViolation.class);
+
+            booking.markLineReleased(hotel.id());
+            booking.fail("payment declined");
+            assertThat(booking.status()).isEqualTo(BookingStatus.FAILED);
+        }
+
+        @Test
+        void failedBookingIsTerminal() {
+            Booking booking = newBooking();
+            booking.fail("validation");
+            var lineId = booking.lines().getFirst().id();
+
+            assertThatThrownBy(() -> booking.markHoldRequested(lineId)).isInstanceOf(DomainRuleViolation.class);
+            assertThatThrownBy(booking::confirm).isInstanceOf(DomainRuleViolation.class);
+        }
+    }
+
+    @Nested
+    class Cancellation {
+
+        @Test
+        void freeCancellationDeadlineIsTheEarliestLineDeadlineInWorkingDays() {
+            // Hotel: Mon 3 May minus 3 working days in FR -> Fri 30 (1), Thu 29 holiday, Wed 28 (2), Tue 27 (3)
+            assertThat(newBooking().freeCancellationDeadline(CALENDARS)).isEqualTo(LocalDate.of(2027, 4, 27));
+        }
+
+        @Test
+        void quoteAppliesEachSuppliersOwnCalendarAndPolicy() {
+            CancellationQuote quote = newBooking().quoteCancellation(LocalDate.of(2027, 4, 28), CALENDARS);
+
+            assertThat(quote.lines()).extracting(CancellationQuote.LinePenalty::freeCancellationDeadline)
+                    .containsExactly(
+                            LocalDate.of(2027, 4, 27),  // hotel FR
+                            LocalDate.of(2027, 5, 3),   // coach FR: Tue 4 May minus 1 working day
+                            LocalDate.of(2027, 5, 4));  // guide BE: Fri 7 May, Thu 6 Ascension skipped -> Wed 5, Tue 4
+            assertThat(quote.lines()).extracting(CancellationQuote.LinePenalty::penalty)
+                    .containsExactly(Money.of("1000.00", "EUR"), Money.zero("EUR"), Money.zero("EUR"));
+            assertThat(quote.supplierPenalty()).isEqualTo(Money.of("1000.00", "EUR"));
+            assertThat(quote.customerRefund()).isEqualTo(Money.of("2900.00", "EUR"));
+        }
+
+        @Test
+        void cancelledOnlyAfterEverySupplierLineIsReleased() {
+            Booking booking = confirmedBooking();
+
+            booking.requestCancellation();
+            assertThat(booking.status()).isEqualTo(BookingStatus.CANCELLING);
+            assertThatThrownBy(booking::completeCancellation).isInstanceOf(DomainRuleViolation.class);
+
+            booking.lines().forEach(l -> booking.markLineReleased(l.id()));
+            booking.completeCancellation();
+            assertThat(booking.status()).isEqualTo(BookingStatus.CANCELLED);
+        }
+
+        @Test
+        void pendingBookingCannotBeCancelledItFailsInstead() {
+            assertThatThrownBy(() -> newBooking().requestCancellation())
+                    .isInstanceOf(IllegalStateTransitionException.class);
+        }
+
+        private Booking confirmedBooking() {
+            Booking booking = Booking.request(BookingId.newId(), TOUR, new CustomerId("agency-42"),
+                    List.of(hotelParis(), coachParis(), guideBrussels()));
+            booking.lines().forEach(l -> {
+                booking.markHoldRequested(l.id());
+                booking.markHoldSucceeded(l.id(), "H");
+                booking.markLineConfirmed(l.id(), "C");
+            });
+            booking.confirm();
+            return booking;
+        }
+    }
+}

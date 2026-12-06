@@ -1,0 +1,30 @@
+server:
+  port: ${SERVER_PORT:8101}
+  shutdown: graceful            # finish in-flight requests on SIGTERM (K8s rolling deploys)
+
+spring:
+  application:
+    name: booking-service
+  threads:
+    virtual:
+      enabled: true             # Java 21 virtual threads: blocking supplier I/O without a huge platform-thread pool
+  lifecycle:
+    timeout-per-shutdown-phase: 20s
+  # Phase 2 adds: datasource (booking_db), JPA, Flyway, Kafka producer (outbox), Resilience4j for supplier calls.
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics
+  endpoint:
+    health:
+      probes:
+        enabled: true           # /actuator/health/liveness and /readiness for Kubernetes
+  info:
+    env:
+      enabled: true
+
+info:
+  service:
+    description: Tour & booking API, booking saga orchestrator
