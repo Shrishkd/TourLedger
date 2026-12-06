@@ -12,6 +12,12 @@
 #   Redis           localhost:6379   (override with REDIS_PORT)
 #   Keycloak        http://localhost:8180  (admin/admin; realm "tourledger", users agency-42, agency-7, ops-alice)
 #   Mailpit         SMTP localhost:1025, inbox UI http://localhost:8025
+#
+# Observability (Phase 6, ADR-0019), opt-in:   docker compose --profile observability up -d
+#   Grafana         http://localhost:3000  (dashboards "TourLedger"; anonymous editor locally, admin/admin)
+#   Prometheus      http://localhost:9090  (alerts: /alerts; scrapes the services on the host)
+#   Tempo           http://localhost:3200  (query via Grafana Explore)
+#   OTel Collector  OTLP http://localhost:4318 (services' default OTEL_EXPORTER_OTLP_ENDPOINT), gRPC 4317
 
 name: tourledger
 
@@ -239,6 +245,69 @@ services:
       timeout: 3s
       retries: 10
 
+  # ------------------------------------------------------------------ Observability (Phase 6, profile "observability")
+  # Services (on the host) --OTLP--> collector --> Tempo;  Prometheus --scrape--> services;  Grafana reads both.
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.166.0
+    container_name: tourledger-otel-collector
+    profiles: ["observability"]
+    restart: unless-stopped
+    command: ["--config=/etc/otelcol/config.yaml"]
+    ports: ["4317:4317", "4318:4318"]
+    environment:
+      TRACE_SAMPLE_PERCENT: ${TRACE_SAMPLE_PERCENT:-100}
+    volumes:
+      - ./infra/observability/otel-collector.yaml:/etc/otelcol/config.yaml:ro
+    depends_on: [tempo]
+    mem_limit: 256m
+
+  tempo:
+    image: grafana/tempo:2.10.10
+    container_name: tourledger-tempo
+    profiles: ["observability"]
+    restart: unless-stopped
+    command: ["-config.file=/etc/tempo.yaml"]
+    user: "0"                       # writes its WAL/blocks to the named volume
+    ports: ["3200:3200"]
+    volumes:
+      - ./infra/observability/tempo.yaml:/etc/tempo.yaml:ro
+      - tempo-data:/var/tempo
+    mem_limit: 512m
+
+  prometheus:
+    image: prom/prometheus:v3.16.0
+    container_name: tourledger-prometheus
+    profiles: ["observability"]
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=7d
+      - --enable-feature=exemplar-storage        # trace ids on histogram buckets -> "jump to trace" in Grafana
+      - --web.enable-remote-write-receiver       # Tempo's metrics generator writes the service graph here
+    ports: ["9090:9090"]
+    extra_hosts: ["host.docker.internal:host-gateway"]   # Linux; Docker Desktop resolves it anyway
+    volumes:
+      - ./infra/observability/prometheus:/etc/prometheus:ro
+      - prometheus-data:/prometheus
+    mem_limit: 512m
+
+  grafana:
+    image: grafana/grafana:12.4.16
+    container_name: tourledger-grafana
+    profiles: ["observability"]
+    restart: unless-stopped
+    ports: ["3000:3000"]
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"          # local only: no login to look at dashboards
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Editor         # Explore (traces) needs Editor
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_FEATURE_TOGGLES_ENABLE: traceqlEditor
+    volumes:
+      - ./infra/observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./infra/observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on: [prometheus, tempo]
+    mem_limit: 256m
+
   # ------------------------------------------------------------------ Kafka UI (dev convenience)
   kafka-ui:
     image: kafbat/kafka-ui:v1.5.1
@@ -257,3 +326,5 @@ services:
 
 volumes:
   postgres-data:
+  tempo-data:
+  prometheus-data:
