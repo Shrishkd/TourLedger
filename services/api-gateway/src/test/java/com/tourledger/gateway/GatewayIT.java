@@ -3,6 +3,7 @@ package com.tourledger.gateway;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.autoconfigure.actuate.observability.AutoConfigureObservability;
 import org.springframework.boot.test.autoconfigure.web.reactive.AutoConfigureWebTestClient;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.http.HttpStatus;
@@ -38,9 +39,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 @Testcontainers
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
         "tourledger.gateway.rate-limit.writes.replenish-rate=1",
-        "tourledger.gateway.rate-limit.writes.burst-capacity=3"
+        "tourledger.gateway.rate-limit.writes.burst-capacity=3",
+        "management.otlp.tracing.export.enabled=false"
 })
 @AutoConfigureWebTestClient
+@AutoConfigureObservability
 class GatewayIT extends GatewayTestSupport {
 
     @Container
@@ -105,6 +108,28 @@ class GatewayIT extends GatewayTestSupport {
                 .withHeader("X-User-Roles", equalTo("customer"))           // only roles the services know
                 .withHeader("X-Correlation-Id", equalTo("support-ticket-4711"))
                 .withHeader("Authorization", absent()));
+    }
+
+    /** Phase 6 (ADR-0019): the gateway is a hop of the trace, not its end. */
+    @Test
+    void theTraceContinuesToTheServiceAndMetricsAreExposed() {
+        String traceId = UUID.randomUUID().toString().replace("-", "");
+        client.get().uri("/api/v1/tours/" + UUID.randomUUID())
+                .headers(h -> {
+                    h.setBearerAuth(token("agency-42", "customer"));
+                    h.set("traceparent", "00-" + traceId + "-a3ce929d0e0e4736-01");
+                })
+                .exchange().expectStatus().isOk();
+
+        // same trace id, a span of the gateway as parent (not the client's span)
+        backend.verify(getRequestedFor(urlPathMatching("/api/v1/tours/.*"))
+                .withHeader("traceparent", matching("00-" + traceId + "-(?!a3ce929d0e0e4736)[0-9a-f]{16}-01")));
+
+        client.get().uri("/actuator/prometheus").exchange().expectStatus().isOk()
+                .expectBody(String.class).value(body -> assertThat(body)
+                        .contains("http_server_requests_seconds_bucket")
+                        .contains("application=\"api-gateway\"")
+                        .containsPattern("tourledger_gateway_rate_limiter_redis_up\\{[^}]*} 1\\.0"));
     }
 
     @Test

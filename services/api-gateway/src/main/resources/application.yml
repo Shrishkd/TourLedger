@@ -5,6 +5,9 @@ server:
 spring:
   application:
     name: api-gateway
+  reactor:
+    # Trace and MDC follow the request across Reactor's thread hops (log lines carry the trace id)
+    context-propagation: auto
   security:
     oauth2:
       resourceserver:
@@ -79,11 +82,15 @@ management:
   endpoints:
     web:
       exposure:
-        include: health,info,metrics,gateway
+        include: health,info,metrics,prometheus,gateway
   endpoint:
     health:
       probes:
         enabled: true
+  observations:
+    enable:
+      # Spring Security emits ~6 spans per request (each filter chain stage); the request span is enough here
+      spring.security: false
   health:
     # The rate limiter fails open, so Redis being down must not take the gateway out of the load balancer.
     redis:

@@ -44,6 +44,9 @@ class SecurityConfig {
                 .logout(ServerHttpSecurity.LogoutSpec::disable)
                 .authorizeExchange(auth -> auth
                         .pathMatchers("/actuator/health/**", "/actuator/info").permitAll()
+                        // Scraped by Prometheus, which holds no Keycloak token. No customer data in it (ids are never
+                        // metric tags, ADR-0019); the ingress routes only /api/** (Phase 8), so it is internal.
+                        .pathMatchers("/actuator/prometheus").permitAll()
                         .pathMatchers("/actuator/**").hasRole(OPS)
                         .pathMatchers("/api/v1/admin/**", "/api/v1/payments/**", "/api/v1/ledger/**").hasRole(OPS)
                         .pathMatchers(HttpMethod.POST, "/api/v1/tours/**").hasRole(OPS)

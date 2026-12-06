@@ -25,6 +25,11 @@
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-actuator</artifactId>
         </dependency>
+        <!-- Phase 6: metrics for Prometheus, traces over OTLP, telemetry conventions (ADR-0019) -->
+        <dependency>
+            <groupId>com.tourledger</groupId>
+            <artifactId>observability</artifactId>
+        </dependency>
         <!-- Phase 5: validate Keycloak JWTs at the edge (signature via JWKS, issuer, audience, expiry) -->
         <dependency>
             <groupId>org.springframework.boot</groupId>
@@ -54,6 +59,11 @@
         <dependency>
             <groupId>org.wiremock</groupId>
             <artifactId>wiremock-standalone</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.awaitility</groupId>
+            <artifactId>awaitility</artifactId>
             <scope>test</scope>
         </dependency>
     </dependencies>
