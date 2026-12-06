@@ -1,0 +1,17 @@
+# Architecture Decision Records
+
+Format: [Michael Nygard's ADR template](https://cognitect.com/blog/2011/11/15/documenting-architecture-decisions):
+Context → Decision → Consequences, plus **Alternatives considered** and **How to defend it** (the interview angle).
+ADRs are immutable once accepted; a changed decision gets a new ADR that supersedes the old one.
+
+| # | Decision | Status |
+|---|---|---|
+| [0001](0001-orchestrated-saga.md) | Orchestrated saga for multi-supplier bookings | Accepted |
+| [0002](0002-transactional-outbox-with-debezium.md) | Transactional outbox, published by Debezium CDC | Accepted |
+| [0003](0003-avro-schema-registry.md) | Avro + Schema Registry, FULL_TRANSITIVE, in-app serialisation | Accepted |
+| [0004](0004-database-per-service.md) | Database per service (one Postgres server locally) | Accepted |
+| [0005](0005-hexagonal-architecture.md) | Hexagonal architecture, enforced by ArchUnit; minimal shared kernel | Accepted |
+| [0006](0006-kafka-topology.md) | Kafka topology: KRaft x3, RF 3 / min ISR 2, key = bookingId | Accepted |
+| [0007](0007-saga-step-transports.md) | Sync HTTP to suppliers, async Kafka to payments, 202-Accepted API | Accepted |
+| [0008](0008-money-as-minor-units.md) | Money as `long` minor units; one currency per booking | Accepted |
+| [0009](0009-delivery-semantics.md) | At-least-once + idempotency everywhere ("effectively once") | Accepted |
