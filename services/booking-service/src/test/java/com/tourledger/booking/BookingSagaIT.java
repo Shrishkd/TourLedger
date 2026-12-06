@@ -1,6 +1,13 @@
 package com.tourledger.booking;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.tourledger.events.booking.BookingConfirmed;
+import com.tourledger.events.booking.BookingFailed;
+import io.confluent.kafka.serializers.AbstractKafkaSchemaSerDeConfig;
+import io.confluent.kafka.serializers.KafkaAvroDeserializer;
+import io.confluent.kafka.serializers.KafkaAvroDeserializerConfig;
+import org.apache.avro.specific.SpecificRecord;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import com.github.tomakehurst.wiremock.WireMockServer;
 import com.github.tomakehurst.wiremock.client.MappingBuilder;
 import com.github.tomakehurst.wiremock.stubbing.Scenario;
@@ -54,7 +61,9 @@ import static org.awaitility.Awaitility.await;
         "tourledger.saga.retry-base=100ms",
         "tourledger.saga.retry-max=500ms",
         "tourledger.supplier-client.read-timeout=500ms",
-        "resilience4j.retry.configs.default.wait-duration=50ms"
+        "resilience4j.retry.configs.default.wait-duration=50ms",
+        "tourledger.saga.compensation-max-attempts=3",
+        "tourledger.outbox.schema-registry-url=mock://booking-it"
 })
 @Import(TestcontainersConfiguration.class)
 class BookingSagaIT {
@@ -86,14 +95,26 @@ class BookingSagaIT {
     @Autowired
     private CircuitBreakerRegistry breakers;
 
+    @Autowired
+    private JdbcClient jdbc;
+
+    private final KafkaAvroDeserializer avro = new KafkaAvroDeserializer();
+
+    {
+        avro.configure(Map.of(AbstractKafkaSchemaSerDeConfig.SCHEMA_REGISTRY_URL_CONFIG, "mock://booking-it",
+                KafkaAvroDeserializerConfig.SPECIFIC_AVRO_READER_CONFIG, true), false);
+    }
+
     @BeforeEach
     void healthySupplier() {
         supplier.resetAll();
-        breakers.getAllCircuitBreakers().forEach(CircuitBreaker::reset);
+        breakers.getAllCircuitBreakers().forEach(CircuitBreaker::reset); // a test's 503 storm must not leak
         supplier.stubFor(put(urlPathMatching(HOLDS)).atPriority(10)
                 .willReturn(okJson(holdBody("HELD", null)).withStatus(201)));
         supplier.stubFor(post(urlPathMatching(HOLDS + "/confirm")).atPriority(10)
                 .willReturn(okJson("{\"status\":\"CONFIRMED\",\"confirmationRef\":\"CNF-" + UUID.randomUUID() + "\"}")));
+        supplier.stubFor(post(urlPathMatching(HOLDS + "/release")).atPriority(10)
+                .willReturn(okJson("{\"status\":\"RELEASED\"}")));
     }
 
     @Test
@@ -141,6 +162,14 @@ class BookingSagaIT {
         assertThat(holdRequests(sagaId)).extracting(BookingSagaIT::decodedUrl)
                 .containsExactlyInAnyOrderElementsOf(StreamSupport.stream(booking.get("lines").spliterator(), false)
                         .map(line -> "/api/v1/holds/" + sagaId + ":" + line.get("id").asText()).toList());
+
+        List<SpecificRecord> events = outboxEvents(bookingId);
+        assertThat(events).extracting(e -> e.getSchema().getName())
+                .containsExactly("BookingRequested", "BookingConfirmed");
+        BookingConfirmed confirmed = (BookingConfirmed) events.get(1);
+        assertThat(confirmed.getMetadata().getCorrelationId()).isEqualTo(sagaId);
+        assertThat(confirmed.getTotalSellPrice().getAmountMinor()).isEqualTo(390_000L);
+        assertThat(confirmed.getLines()).allSatisfy(l -> assertThat(l.getSupplierReference()).startsWith("CNF-"));
     }
 
     @Test
@@ -208,33 +237,90 @@ class BookingSagaIT {
     }
 
     @Test
-    void definitiveRejectionParksTheSagaForCompensation() {
+    void definitiveRejectionReleasesEveryOtherLineThenFailsTheBooking() {
         String product = "HTL-" + UUID.randomUUID();
         supplier.stubFor(holdOf(product).willReturn(okJson(holdBody("REJECTED", "SOLD_OUT")).withStatus(201)));
 
         String bookingId = requestBooking(null, product).getBody().get("bookingId").asText();
-        JsonNode booking = awaitSaga(bookingId, "COMPENSATING");
+        JsonNode booking = awaitStatus(bookingId, "FAILED");
 
-        assertThat(booking.get("status").asText()).isEqualTo("PENDING"); // FAILED only once compensation is done
-        assertThat(booking.at("/saga/lastError").asText()).contains("SOLD_OUT");
+        assertThat(booking.at("/saga/status").asText()).isEqualTo("COMPENSATED");
+        assertThat(booking.get("failureReason").asText()).startsWith("SUPPLIER_REJECTED").contains("SOLD_OUT");
         assertThat(booking.get("lines")).extracting(l -> l.get("status").asText())
-                .containsExactlyInAnyOrder("REJECTED", "HELD", "HELD");
-        // nothing is confirmed after a rejection
-        supplier.verify(0, postRequestedFor(urlPathMatching(keyPrefix(booking.at("/saga/sagaId").asText())
-                + ".*/confirm")));
+                .containsExactlyInAnyOrder("REJECTED", "RELEASED", "RELEASED");
+        String sagaId = booking.at("/saga/sagaId").asText();
+        // the two HELD lines are released (with their own hold keys); the rejected one holds nothing
+        assertThat(releaseRequests(sagaId)).hasSize(2);
+        supplier.verify(0, postRequestedFor(urlPathMatching(keyPrefix(sagaId) + ".*/confirm")));
+
+        // outbox: BookingRequested, then BookingFailed, nothing in between
+        List<SpecificRecord> events = outboxEvents(bookingId);
+        assertThat(events).extracting(e -> e.getSchema().getName()).containsExactly("BookingRequested", "BookingFailed");
+        BookingFailed failed = (BookingFailed) events.get(1);
+        assertThat(failed.getReasonCode()).isEqualTo("SUPPLIER_REJECTED");
+        assertThat(failed.getMetadata().getCorrelationId()).isEqualTo(sagaId);
     }
 
     @Test
-    void refusedConfirmationParksTheSagaForCompensation() {
+    void refusedConfirmationReleasesEveryLine() {
         supplier.stubFor(post(urlPathMatching(HOLDS + "/confirm")).atPriority(1).willReturn(aResponse()
                 .withStatus(409).withHeader("Content-Type", "application/problem+json")
                 .withBody("{\"status\":409,\"holdStatus\":\"EXPIRED\"}")));
 
         String bookingId = requestBooking(null, "HTL-" + UUID.randomUUID()).getBody().get("bookingId").asText();
-        JsonNode booking = awaitSaga(bookingId, "COMPENSATING");
+        JsonNode booking = awaitStatus(bookingId, "FAILED");
 
-        assertThat(booking.get("status").asText()).isEqualTo("PENDING");
-        assertThat(booking.at("/saga/lastError").asText()).contains("HOLD_EXPIRED");
+        assertThat(booking.get("failureReason").asText()).startsWith("SUPPLIER_CONFIRM_REFUSED").contains("HOLD_EXPIRED");
+        assertThat(booking.get("lines")).allSatisfy(l -> assertThat(l.get("status").asText()).isEqualTo("RELEASED"));
+        assertThat(releaseRequests(booking.at("/saga/sagaId").asText())).hasSize(3);
+    }
+
+    @Test
+    void releaseWithUnknownOutcomeIsRetriedUntilTheSupplierAnswers() {
+        String product = "HTL-" + UUID.randomUUID();
+        supplier.stubFor(holdOf(product).willReturn(okJson(holdBody("REJECTED", "SOLD_OUT")).withStatus(201)));
+        // 7 x 503: more than one saga run can absorb (2 lines x 3 in-call attempts), so the saga must park the
+        // compensation with UNKNOWN outcomes and resume it later, with the same keys.
+        String state = Scenario.STARTED;
+        for (int i = 1; i <= 7; i++) {
+            supplier.stubFor(anyRelease().inScenario("flaky-release").whenScenarioStateIs(state)
+                    .willReturn(aResponse().withStatus(503)).willSetStateTo("failed-" + i));
+            state = "failed-" + i;
+        }
+        supplier.stubFor(anyRelease().inScenario("flaky-release").whenScenarioStateIs(state)
+                .willReturn(okJson("{\"status\":\"RELEASED\"}")));
+
+        String bookingId = requestBooking(null, product).getBody().get("bookingId").asText();
+        JsonNode booking = awaitStatus(bookingId, "FAILED");
+
+        assertThat(booking.at("/saga/status").asText()).isEqualTo("COMPENSATED");
+        assertThat(releaseRequests(booking.at("/saga/sagaId").asText())).hasSizeGreaterThanOrEqualTo(9);
+    }
+
+    @Test
+    void compensationThatKeepsFailingNeedsAttentionAndCanBeRetriedByAnOperator() {
+        String product = "HTL-" + UUID.randomUUID();
+        supplier.stubFor(holdOf(product).willReturn(okJson(holdBody("REJECTED", "SOLD_OUT")).withStatus(201)));
+        supplier.stubFor(post(urlPathMatching(HOLDS + "/release")).atPriority(1).willReturn(aResponse().withStatus(503)));
+
+        String bookingId = requestBooking(null, product).getBody().get("bookingId").asText();
+        JsonNode parked = awaitSaga(bookingId, "NEEDS_ATTENTION");
+        String sagaId = parked.at("/saga/sagaId").asText();
+
+        assertThat(parked.get("status").asText()).isEqualTo("PENDING");   // never FAILED while lines may be held
+        assertThat(rest.getForObject("/api/v1/admin/sagas/needs-attention", JsonNode.class).findValuesAsText("sagaId"))
+                .contains(sagaId);
+
+        // the supplier recovers, the operator retries
+        supplier.resetAll();
+        healthySupplier();
+        ResponseEntity<JsonNode> retry = rest.postForEntity("/api/v1/admin/sagas/{id}/retry-compensation", null,
+                JsonNode.class, sagaId);
+        assertThat(retry.getStatusCode()).isEqualTo(HttpStatus.OK);
+
+        assertThat(awaitStatus(bookingId, "FAILED").at("/saga/status").asText()).isEqualTo("COMPENSATED");
+        assertThat(rest.postForEntity("/api/v1/admin/sagas/{id}/retry-compensation", null, String.class, sagaId)
+                .getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
     }
 
     @Test
@@ -291,6 +377,22 @@ class BookingSagaIT {
     private static MappingBuilder holdOf(String product) {
         return put(urlPathMatching(HOLDS)).atPriority(1)
                 .withRequestBody(matchingJsonPath("$.productCode", equalTo(product)));
+    }
+
+    private static MappingBuilder anyRelease() {
+        return post(urlPathMatching(HOLDS + "/release")).atPriority(1);
+    }
+
+    /** Outbox rows of one booking in commit order, decoded with the same (mock) Schema Registry the service used. */
+    private List<SpecificRecord> outboxEvents(String bookingId) {
+        return jdbc.sql("SELECT payload FROM outbox WHERE aggregate_id = :id ORDER BY created_at, event_type DESC")
+                .param("id", bookingId)
+                .query((rs, i) -> (SpecificRecord) avro.deserialize("tourledger.booking.events", rs.getBytes(1)))
+                .list();
+    }
+
+    private static List<LoggedRequest> releaseRequests(String sagaId) {
+        return supplier.findAll(postRequestedFor(urlPathMatching(keyPrefix(sagaId) + "[^/]+/release")));
     }
 
     private static String holdBody(String status, String reason) {
