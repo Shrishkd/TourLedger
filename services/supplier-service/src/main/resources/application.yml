@@ -10,6 +10,34 @@ spring:
       enabled: true
   lifecycle:
     timeout-per-shutdown-phase: 20s
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/supplier_db}
+    username: ${DB_USER:supplier}
+    password: ${DB_PASSWORD:supplier}
+    hikari:
+      maximum-pool-size: ${DB_POOL_SIZE:20}
+  flyway:
+    locations: classpath:db/migration,classpath:db/seed
+  mvc:
+    problemdetails:
+      enabled: true
+  jackson:
+    serialization:
+      write-dates-as-timestamps: false
+
+tourledger:
+  supplier:
+    hold-ttl: PT15M            # how long a hold blocks inventory without confirmation
+    expiry:
+      interval: PT30S
+  simulation:
+    slow-response: PT10S       # must exceed booking-service's supplier read timeout to simulate a timeout
+    defaults:                  # mild, realistic latency; failures are switched on per test via the admin API
+      min-latency-ms: 20
+      max-latency-ms: 80
+      error-rate: 0.0
+      timeout-rate: 0.0
+      lost-response-rate: 0.0
 
 management:
   endpoints:
@@ -20,10 +48,11 @@ management:
     health:
       probes:
         enabled: true
-  info:
-    env:
-      enabled: true
+
+springdoc:
+  swagger-ui:
+    path: /swagger-ui.html
 
 info:
   service:
-    description: Mock supplier systems (hotel, coach, guide...) with inventory, holds and configurable latency/failure.
+    description: Mock supplier systems with inventory, idempotent holds and fault injection
