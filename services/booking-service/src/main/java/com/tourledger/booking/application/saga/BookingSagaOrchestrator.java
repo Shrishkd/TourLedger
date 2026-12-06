@@ -2,6 +2,7 @@ package com.tourledger.booking.application.saga;
 
 import com.tourledger.booking.application.port.out.BookingEventPublisher;
 import com.tourledger.booking.application.port.out.BookingRepository;
+import com.tourledger.booking.application.port.out.PaymentCommandPublisher;
 import com.tourledger.booking.application.port.out.SagaRepository;
 import com.tourledger.booking.application.port.out.SupplierGateway;
 import com.tourledger.booking.application.port.out.SupplierGateway.ConfirmOutcome;
@@ -14,6 +15,7 @@ import com.tourledger.booking.domain.model.BookingStatus;
 import com.tourledger.booking.domain.model.Ids.BookingId;
 import com.tourledger.booking.domain.model.Ids.LineId;
 import com.tourledger.booking.domain.model.LineStatus;
+import com.tourledger.booking.domain.model.PaymentState;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
@@ -34,8 +36,8 @@ import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.Function;
 
 /**
- * Drives one booking saga: <b>hold every line → confirm every line → CONFIRMED</b>, or, if that cannot happen,
- * <b>release every line that may hold inventory → FAILED</b>.
+ * Drives one booking saga: <b>hold every line → charge the customer → confirm every line → CONFIRMED</b>, or, if
+ * that cannot happen, <b>refund the customer and release every line that may hold inventory → FAILED</b>.
  *
  * <h2>Step pattern: record intent → call → record outcome</h2>
  * Each step is split into short transactions with the remote calls OUTSIDE any transaction (no DB connection or
@@ -57,6 +59,12 @@ import java.util.function.Function;
  * Every write uses the saga version read at the start of the step. If the lease was taken over meanwhile
  * (claiming bumps the version), the write fails and this runner steps back instead of overwriting the new owner.
  *
+ * <h2>Payment (Phase 4, ADR-0014)</h2>
+ * Charging is asynchronous: when every line is held, ONE transaction records CHARGE_REQUESTED, writes ChargeCustomer
+ * to the outbox and moves the saga to CHARGING. The run ends there; payment-service's reply (PaymentCaptured /
+ * PaymentFailed) is handled by {@code PaymentReplyService}, which moves the saga on and kicks it. CHARGING has no
+ * deadline: the saga never walks away from a charge whose outcome it does not know.
+ *
  * <h2>Events</h2>
  * BookingConfirmed / BookingFailed are written to the outbox in the same transaction as the status change.
  */
@@ -70,17 +78,19 @@ public class BookingSagaOrchestrator {
     private final BookingRepository bookings;
     private final SupplierGateway suppliers;
     private final BookingEventPublisher events;
+    private final PaymentCommandPublisher paymentCommands;
     private final TransactionTemplate tx;
     private final SagaSettings settings;
     private final Clock clock;
 
     public BookingSagaOrchestrator(SagaRepository sagas, BookingRepository bookings, SupplierGateway suppliers,
-                                   BookingEventPublisher events, TransactionTemplate tx, SagaSettings settings,
-                                   Clock clock) {
+                                   BookingEventPublisher events, PaymentCommandPublisher paymentCommands,
+                                   TransactionTemplate tx, SagaSettings settings, Clock clock) {
         this.sagas = sagas;
         this.bookings = bookings;
         this.suppliers = suppliers;
         this.events = events;
+        this.paymentCommands = paymentCommands;
         this.tx = tx;
         this.settings = settings;
         this.clock = clock;
@@ -93,7 +103,7 @@ public class BookingSagaOrchestrator {
             if (!saga.status().isActive()) {
                 return;
             }
-            if (saga.status().isForward() && saga.deadlinePassed(clock.instant())) {
+            if (saga.status().hasDeadline() && saga.deadlinePassed(clock.instant())) {
                 inTx(() -> {
                     saga.startCompensation("SAGA_DEADLINE_EXCEEDED", saga.lastError(), clock.instant(), settings.lease());
                     sagas.update(saga);
@@ -104,6 +114,7 @@ public class BookingSagaOrchestrator {
             boolean progressed = switch (saga.status()) {
                 case STARTED -> begin(saga);
                 case RESERVING -> reserve(saga);
+                case CHARGING -> awaitPayment(saga);
                 case CONFIRMING -> confirm(saga);
                 case COMPENSATING -> compensate(saga);
                 default -> false;
@@ -157,6 +168,10 @@ public class BookingSagaOrchestrator {
                     case HoldOutcome.Unknown u -> unknown.add(u.cause());
                 }
             });
+            boolean chargeNow = !b.anyLineRejected() && b.allLinesHeld();
+            if (chargeNow) {
+                b.requestCharge();      // same transaction and same (single) aggregate update as the hold outcomes
+            }
             bookings.update(b);
 
             if (b.anyLineRejected()) {
@@ -167,17 +182,40 @@ public class BookingSagaOrchestrator {
                 log.info("saga {}: hold rejected {}, compensating", saga.sagaId(), reasons);
                 return true; // go straight on to compensation
             }
-            if (b.allLinesHeld()) {
-                saga.advanceTo(SagaStatus.CONFIRMING, now, settings.lease());
+            if (chargeNow) {
+                // intent + command + state change in ONE transaction: the charge can be neither lost nor duplicated
+                paymentCommands.chargeCustomer(b, saga);
+                saga.awaitPayment(now, settings.paymentReplyTimeout());
                 sagas.update(saga);
-                return true;
+                log.info("saga {}: every line held, charging {}", saga.sagaId(), b.totalSellPrice());
+                return false; // the payment reply moves the saga on
             }
             retryLater(saga, now, unknown.size() + " hold outcome(s) unknown: " + unknown);
             return false;
         });
     }
 
-    // ------------------------------------------------------------------ step 2: confirm every line
+    // ------------------------------------------------------------------ step 2: wait for the payment reply
+
+    /**
+     * The poller only gets here when the reply is late (it normally arrives first and moves the saga on). The
+     * ChargeCustomer command is durable (outbox → Kafka) and so is the reply, so a late reply means payment-service
+     * is down or slow: there is nothing to re-send and nothing to undo. Record it (visible in the API, alertable)
+     * and keep waiting. Compensating here could refund nothing and then let a late capture keep the money.
+     */
+    private boolean awaitPayment(SagaInstance saga) {
+        return inTx(() -> {
+            Booking b = loadBooking(saga.bookingId());
+            Instant now = clock.instant();
+            saga.scheduleRetry(now, settings.paymentReplyTimeout(),
+                    "no payment reply yet (payment " + b.payment() + ", check " + (saga.attempt() + 1) + ")");
+            sagas.update(saga);
+            log.warn("saga {}: still waiting for the payment reply ({})", saga.sagaId(), saga.lastError());
+            return false;
+        });
+    }
+
+    // ------------------------------------------------------------------ step 3: confirm every line
 
     private boolean confirm(SagaInstance saga) {
         Booking booking = inTx(() -> loadBooking(saga.bookingId()));
@@ -224,16 +262,32 @@ public class BookingSagaOrchestrator {
         });
     }
 
-    // ------------------------------------------------------------------ compensation: release every line
+    // ------------------------------------------------------------------ compensation: refund + release
 
     /**
-     * Releases every line that MAY hold supplier inventory: HELD, CONFIRMED and also HOLD_REQUESTED (its outcome is
-     * unknown, so the hold may exist; releasing an unknown key leaves a tombstone at the supplier, so a late
-     * hold request reserves nothing). REJECTED and PENDING lines hold nothing. Only when no line may hold
-     * inventory does the booking become FAILED and BookingFailed get published.
+     * Gives back everything the saga took, in parallel:
+     * <ul>
+     *   <li><b>Money</b>: a CAPTURED payment gets a RefundPayment command (recorded as REFUND_REQUESTED in the same
+     *       transaction); payment-service's PaymentRefunded reply completes it.</li>
+     *   <li><b>Inventory</b>: every line that MAY hold supplier inventory is released: HELD, CONFIRMED and also
+     *       HOLD_REQUESTED (its outcome is unknown, so the hold may exist; releasing an unknown key leaves a
+     *       tombstone at the supplier, so a late hold request reserves nothing). REJECTED and PENDING hold nothing.</li>
+     * </ul>
+     * Only when no line may hold inventory AND no customer money is with us does the booking become FAILED and
+     * BookingFailed get published (the aggregate enforces both).
      */
     private boolean compensate(SagaInstance saga) {
-        Booking booking = inTx(() -> loadBooking(saga.bookingId()));
+        Booking booking = inTx(() -> {
+            Booking b = loadBooking(saga.bookingId());
+            if (b.status() == BookingStatus.PENDING && b.payment() == PaymentState.CAPTURED) {
+                b.requestRefund();
+                bookings.update(b);
+                paymentCommands.refundPayment(b, saga, saga.compensationReasonCode());
+                log.info("saga {}: refund of {} requested", saga.sagaId(), b.totalSellPrice());
+                return loadBooking(saga.bookingId());
+            }
+            return b;
+        });
         if (booking.status() != BookingStatus.PENDING) {
             // Booking and saga change in ONE transaction, so this means manual intervention happened. Never guess.
             return inTx(() -> {
@@ -262,6 +316,15 @@ public class BookingSagaOrchestrator {
                 }
             });
 
+            if (b.linesRequiringCompensation().isEmpty() && b.payment().mayHoldCustomerMoney()) {
+                // Inventory is back; the money is on its way back. The reply wakes the saga up; this is only the
+                // fallback poll. Not counted towards NEEDS_ATTENTION: payment-service alerts on its own unresolved
+                // refunds, and parking here would hide a refund that is merely slow.
+                bookings.update(b);
+                saga.scheduleRetry(now, settings.paymentReplyTimeout(), "waiting for payment " + b.payment());
+                sagas.update(saga);
+                return false;
+            }
             if (b.linesRequiringCompensation().isEmpty()) {
                 b.fail(saga.compensationReason());   // the aggregate refuses if anything is still held
                 bookings.update(b);

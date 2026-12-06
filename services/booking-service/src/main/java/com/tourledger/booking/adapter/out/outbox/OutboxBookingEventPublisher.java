@@ -4,6 +4,7 @@ import com.tourledger.booking.application.port.out.BookingEventPublisher;
 import com.tourledger.booking.application.saga.SagaInstance;
 import com.tourledger.booking.domain.model.Booking;
 import com.tourledger.booking.domain.model.BookingLine;
+import com.tourledger.booking.domain.model.PaymentState;
 import com.tourledger.booking.domain.model.WorkingCalendarProvider;
 import com.tourledger.events.booking.BookingConfirmed;
 import com.tourledger.events.booking.BookingFailed;
@@ -11,8 +12,10 @@ import com.tourledger.events.booking.BookingRequested;
 import com.tourledger.events.common.EventMetadata;
 import com.tourledger.events.common.Money;
 import com.tourledger.events.common.SupplierType;
+import com.tourledger.messaging.outbox.OutboxMessage;
+import com.tourledger.messaging.outbox.OutboxWriter;
 import org.apache.avro.specific.SpecificRecord;
-import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
@@ -22,7 +25,7 @@ import java.util.List;
 import java.util.UUID;
 
 /**
- * Transactional outbox (ADR-0002): maps domain state to Avro events and INSERTs them into {@code outbox} within the
+ * Transactional outbox (ADR-0002): maps domain state to Avro events and appends them to {@code outbox} within the
  * caller's transaction. Debezium publishes committed rows to Kafka; a rolled-back transaction leaves no event.
  *
  * <p>{@code Propagation.MANDATORY}: calling this outside a transaction is a bug (the event could exist without its
@@ -35,26 +38,24 @@ class OutboxBookingEventPublisher implements BookingEventPublisher {
     static final String PRODUCER = "booking-service";
     static final String AGGREGATE_TYPE = "Booking";
 
-    private final JdbcClient jdbc;
-    private final AvroEventSerializer serializer;
+    private final OutboxWriter outbox;
     private final WorkingCalendarProvider calendars;
-    private final OutboxProperties props;
+    private final String topic;
     private final Clock clock;
 
-    OutboxBookingEventPublisher(JdbcClient jdbc, AvroEventSerializer serializer, WorkingCalendarProvider calendars,
-                                OutboxProperties props, Clock clock) {
-        this.jdbc = jdbc;
-        this.serializer = serializer;
+    OutboxBookingEventPublisher(OutboxWriter outbox, WorkingCalendarProvider calendars,
+                                @Value("${tourledger.topics.booking-events}") String topic, Clock clock) {
+        this.outbox = outbox;
         this.calendars = calendars;
-        this.props = props;
+        this.topic = topic;
         this.clock = clock;
     }
 
     @Override
     public void bookingRequested(Booking b, SagaInstance saga) {
         UUID eventId = UUID.randomUUID();
-        append(eventId, b, "BookingRequested", BookingRequested.newBuilder()
-                .setMetadata(metadata(eventId, "BookingRequested", saga))
+        append(eventId, b, BookingRequested.newBuilder()
+                .setMetadata(metadata(eventId, "BookingRequested", saga, clock))
                 .setBookingId(b.id().value())
                 .setTourId(b.tourId().value())
                 .setCustomerId(b.customerId().value())
@@ -66,12 +67,12 @@ class OutboxBookingEventPublisher implements BookingEventPublisher {
     @Override
     public void bookingConfirmed(Booking b, SagaInstance saga) {
         UUID eventId = UUID.randomUUID();
-        append(eventId, b, "BookingConfirmed", BookingConfirmed.newBuilder()
-                .setMetadata(metadata(eventId, "BookingConfirmed", saga))
+        append(eventId, b, BookingConfirmed.newBuilder()
+                .setMetadata(metadata(eventId, "BookingConfirmed", saga, clock))
                 .setBookingId(b.id().value())
                 .setTourId(b.tourId().value())
                 .setCustomerId(b.customerId().value())
-                .setPaymentId(null)                         // payment step arrives in Phase 4
+                .setPaymentId(b.paymentId().orElse(null))
                 .setLines(lines(b))
                 .setTotalSellPrice(money(b.totalSellPrice()))
                 .setTotalCost(money(b.totalCost()))
@@ -81,32 +82,22 @@ class OutboxBookingEventPublisher implements BookingEventPublisher {
     @Override
     public void bookingFailed(Booking b, SagaInstance saga) {
         UUID eventId = UUID.randomUUID();
-        append(eventId, b, "BookingFailed", BookingFailed.newBuilder()
-                .setMetadata(metadata(eventId, "BookingFailed", saga))
+        append(eventId, b, BookingFailed.newBuilder()
+                .setMetadata(metadata(eventId, "BookingFailed", saga, clock))
                 .setBookingId(b.id().value())
                 .setCustomerId(b.customerId().value())
                 .setReasonCode(saga.compensationReasonCode())
                 .setReason(b.failureReason().orElse(saga.compensationReasonCode()))
-                .setRefundedAmount(null)                    // nothing is charged before Phase 4
+                .setRefundedAmount(b.payment() == PaymentState.REFUNDED ? money(b.totalSellPrice()) : null)
                 .build());
     }
 
-    private void append(UUID eventId, Booking b, String eventType, SpecificRecord event) {
-        String topic = props.bookingEventsTopic();
-        jdbc.sql("""
-                        INSERT INTO outbox (id, aggregate_type, aggregate_id, event_type, topic, payload)
-                        VALUES (:id, :aggregateType, :aggregateId, :eventType, :topic, :payload)
-                        """)
-                .param("id", eventId)
-                .param("aggregateType", AGGREGATE_TYPE)
-                .param("aggregateId", b.id().value().toString())   // Kafka key: all events of a booking, in order
-                .param("eventType", eventType)
-                .param("topic", topic)
-                .param("payload", serializer.serialize(topic, event))
-                .update();
+    private void append(UUID eventId, Booking b, SpecificRecord event) {
+        // key = bookingId: every event of one booking lands in one partition, in commit order
+        outbox.append(new OutboxMessage(eventId, AGGREGATE_TYPE, b.id().value().toString(), topic, event));
     }
 
-    private EventMetadata metadata(UUID eventId, String eventType, SagaInstance saga) {
+    static EventMetadata metadata(UUID eventId, String eventType, SagaInstance saga, Clock clock) {
         return EventMetadata.newBuilder()
                 .setEventId(eventId)
                 .setEventType(eventType)
@@ -135,10 +126,11 @@ class OutboxBookingEventPublisher implements BookingEventPublisher {
                 .setSupplierReference(l.supplierReference())
                 .setCancellationDeadline(l.cancellationPolicy()
                         .deadline(l.serviceDate(), calendars.forCountry(l.supplierCountry())))
+                .setSupplierCountry(l.supplierCountry())
                 .build();
     }
 
-    private static Money money(com.tourledger.kernel.money.Money m) {
+    static Money money(com.tourledger.kernel.money.Money m) {
         return Money.newBuilder().setAmountMinor(m.amountMinor()).setCurrency(m.currencyCode()).build();
     }
 }

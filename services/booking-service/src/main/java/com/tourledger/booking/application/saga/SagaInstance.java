@@ -57,6 +57,35 @@ public final class SagaInstance {
         return sagaId + ":" + lineId.value();
     }
 
+    /** Idempotency key of the charge: however often ChargeCustomer is delivered, the customer is charged once. */
+    public String chargeKey() {
+        return sagaId + ":charge";
+    }
+
+    /** Idempotency key of the compensating refund. */
+    public String refundKey() {
+        return sagaId + ":refund";
+    }
+
+    /**
+     * ChargeCustomer is on its way: wait for payment-service's reply. The reply listener moves the saga on; until
+     * then a poll after {@code replyTimeout} only notes that the answer is late (CHARGING has no deadline).
+     */
+    public void awaitPayment(Instant now, Duration replyTimeout) {
+        this.status = SagaStatus.CHARGING;
+        this.attempt = 0;
+        this.lastError = null;
+        this.nextAttemptAt = now.plus(replyTimeout);
+    }
+
+    /**
+     * A payment reply moved the saga on: lease it to the after-commit kick-off, exactly like a new saga. If that
+     * instance dies, the poller resumes the saga once the lease expires.
+     */
+    public void leaseForRun(Instant now, Duration lease) {
+        this.nextAttemptAt = now.plus(lease);
+    }
+
     /** Progress was made: move on, reset the failure counter, keep the lease. */
     public void advanceTo(SagaStatus next, Instant now, Duration lease) {
         this.status = next;

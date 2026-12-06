@@ -66,7 +66,7 @@ class BookingController {
             @Pattern(regexp = "[A-Za-z0-9_\\-:.]{8,128}") String idempotencyKey,
             @Valid @RequestBody CreateBookingRequest body) {
         RequestBookingResult result = requestBooking.request(new RequestBookingCommand(idempotencyKey,
-                new TourId(body.tourId()), new CustomerId(body.customerId()),
+                new TourId(body.tourId()), new CustomerId(body.customerId()), body.paymentMethodToken(),
                 body.lines().stream().map(LineRequestDto::toDomain).toList()));
 
         UUID id = result.bookingId().value();

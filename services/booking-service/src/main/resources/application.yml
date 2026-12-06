@@ -19,6 +19,17 @@ spring:
       connection-timeout: 3000
   flyway:
     locations: classpath:db/migration,classpath:db/seed   # seed = demo tour (repeatable migration)
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:19092,localhost:29092,localhost:39092}
+    consumer:
+      auto-offset-reset: earliest
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.ByteArrayDeserializer   # decoded in the adapter
+      isolation-level: read-committed
+    producer:                   # only used to forward failed replies to the DLT (events go through the outbox)
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.ByteArraySerializer
+      acks: all
   mvc:
     problemdetails:
       enabled: true
@@ -32,16 +43,24 @@ tourledger:
     read-timeout: 2s            # well below the saga lease (30s), so a call never outlives its lease
   saga:
     lease: 30s
-    timeout: 10m                # after this, an unfinished saga is compensated (Phase 3)
+    timeout: 10m                # forward steps (not CHARGING) past this are compensated
     retry-base: 500ms
     retry-max: 30s
     poll-batch: 50
     poll-interval: 1s
     compensation-max-attempts: 20   # ~10 min of backoff, then NEEDS_ATTENTION (hold TTL is the last safety net)
+    payment-reply-timeout: 30s      # a CHARGING saga notes a late reply after this, and keeps waiting (ADR-0014)
     recovery:
       enabled: true
+  topics:
+    booking-events: tourledger.booking.events
+    payment-commands: tourledger.payment.commands
+    payment-events: tourledger.payment.events       # saga replies (consumed)
+  kafka:
+    partitions: 12                  # dead-letter topic mirrors the source topic
+    replication-factor: 3
   outbox:
-    booking-events-topic: tourledger.booking.events
+    enabled: true
     schema-registry-url: ${SCHEMA_REGISTRY_URL:http://localhost:8081}
     auto-register-schemas: true   # dev only; production: CI registers schemas, services only validate
     retention: 7d

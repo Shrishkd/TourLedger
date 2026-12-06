@@ -12,6 +12,7 @@ import com.tourledger.booking.domain.model.Ids.SegmentId;
 import com.tourledger.booking.domain.model.Ids.TourId;
 import com.tourledger.booking.domain.model.LineRequest;
 import com.tourledger.booking.domain.model.LineStatus;
+import com.tourledger.booking.domain.model.PaymentState;
 import com.tourledger.booking.domain.model.SupplierType;
 import com.tourledger.kernel.money.Money;
 import org.springframework.dao.OptimisticLockingFailureException;
@@ -44,9 +45,10 @@ class JdbcBookingRepository implements BookingRepository {
     public void insert(Booking b, String requestKey, String requestHash) {
         jdbc.sql("""
                         INSERT INTO booking (id, tour_id, customer_id, status, failure_reason, currency,
-                                             total_sell_minor, total_cost_minor, request_key, request_hash, version)
+                                             total_sell_minor, total_cost_minor, request_key, request_hash,
+                                             payment_method_token, payment_status, version)
                         VALUES (:id, :tourId, :customerId, :status, :failureReason, :currency,
-                                :totalSell, :totalCost, :requestKey, :requestHash, :version)
+                                :totalSell, :totalCost, :requestKey, :requestHash, :token, :paymentStatus, :version)
                         """)
                 .param("id", b.id().value())
                 .param("tourId", b.tourId().value())
@@ -58,6 +60,8 @@ class JdbcBookingRepository implements BookingRepository {
                 .param("totalCost", b.totalCost().amountMinor())
                 .param("requestKey", requestKey)
                 .param("requestHash", requestHash)
+                .param("token", b.paymentMethodToken())
+                .param("paymentStatus", b.payment().name())
                 .param("version", b.version())
                 .update();
 
@@ -120,6 +124,10 @@ class JdbcBookingRepository implements BookingRepository {
                         new CustomerId(rs.getString("customer_id")),
                         BookingStatus.valueOf(rs.getString("status")),
                         rs.getString("failure_reason"),
+                        rs.getString("payment_method_token"),
+                        PaymentState.valueOf(rs.getString("payment_status")),
+                        rs.getObject("payment_id", UUID.class),
+                        rs.getString("payment_decline_code"),
                         rs.getLong("version"),
                         lines))
                 .optional();
@@ -129,11 +137,16 @@ class JdbcBookingRepository implements BookingRepository {
     public void update(Booking b) {
         int rows = jdbc.sql("""
                         UPDATE booking SET status = :status, failure_reason = :failureReason,
+                                           payment_status = :paymentStatus, payment_id = :paymentId,
+                                           payment_decline_code = :declineCode,
                                            version = version + 1, updated_at = now()
                          WHERE id = :id AND version = :version
                         """)
                 .param("status", b.status().name())
                 .param("failureReason", b.failureReason().orElse(null))
+                .param("paymentStatus", b.payment().name())
+                .param("paymentId", b.paymentId().orElse(null))
+                .param("declineCode", b.paymentDeclineCode().orElse(null))
                 .param("id", b.id().value())
                 .param("version", b.version())
                 .update();

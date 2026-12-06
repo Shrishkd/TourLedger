@@ -19,12 +19,17 @@ public interface RequestBookingUseCase {
 
     RequestBookingResult request(RequestBookingCommand command);
 
-    /** @param idempotencyKey optional; when present, retries of the same request return the same booking */
-    record RequestBookingCommand(String idempotencyKey, TourId tourId, CustomerId customerId, List<LineRequest> lines) {
+    /**
+     * @param idempotencyKey     optional; when present, retries of the same request return the same booking
+     * @param paymentMethodToken opaque PSP token, charged once every supplier line is held
+     */
+    record RequestBookingCommand(String idempotencyKey, TourId tourId, CustomerId customerId,
+                                 String paymentMethodToken, List<LineRequest> lines) {
 
         public String fingerprint() {
             StringBuilder canonical = new StringBuilder()
-                    .append(tourId.value()).append('|').append(customerId.value());
+                    .append(tourId.value()).append('|').append(customerId.value())
+                    .append('|').append(paymentMethodToken);
             for (LineRequest l : lines) {
                 canonical.append('|').append(l.segmentId().value()).append(',').append(l.supplierType())
                         .append(',').append(l.supplierId()).append(',').append(l.productCode())

@@ -28,8 +28,10 @@ final class BookingDtos {
     private BookingDtos() {
     }
 
+    /** @param paymentMethodToken opaque PSP token, e.g. {@code tok_visa}; card data never reaches TourLedger */
     record CreateBookingRequest(@NotNull UUID tourId,
                                 @NotBlank @Size(max = 64) String customerId,
+                                @NotBlank @Size(max = 128) String paymentMethodToken,
                                 @NotEmpty @Size(max = 50) List<@Valid LineRequestDto> lines) {
     }
 
@@ -56,16 +58,21 @@ final class BookingDtos {
     }
 
     record BookingResponse(UUID id, UUID tourId, String customerId, String status, String failureReason,
-                           MoneyDto totalSellPrice, MoneyDto totalCost, long version, List<LineResponse> lines,
-                           SagaResponse saga) {
+                           MoneyDto totalSellPrice, MoneyDto totalCost, PaymentResponse payment, long version,
+                           List<LineResponse> lines, SagaResponse saga) {
 
         static BookingResponse from(BookingView view) {
             Booking b = view.booking();
             return new BookingResponse(b.id().value(), b.tourId().value(), b.customerId().value(), b.status().name(),
                     b.failureReason().orElse(null), MoneyDto.from(b.totalSellPrice()), MoneyDto.from(b.totalCost()),
+                    new PaymentResponse(b.payment().name(), b.paymentId().orElse(null),
+                            b.paymentDeclineCode().orElse(null)),
                     b.version(), b.lines().stream().map(LineResponse::from).toList(),
                     view.saga() == null ? null : SagaResponse.from(view.saga()));
         }
+    }
+
+    record PaymentResponse(String status, UUID paymentId, String declineCode) {
     }
 
     record LineResponse(UUID id, UUID segmentId, String supplierCountry, String supplierType, String supplierId,

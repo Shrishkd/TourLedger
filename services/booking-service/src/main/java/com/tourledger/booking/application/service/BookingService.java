@@ -72,7 +72,8 @@ public class BookingService implements RequestBookingUseCase, BookingQueries {
             return replayed.get();
         }
         Tour tour = tours.find(cmd.tourId()).orElseThrow(() -> new NotFoundException("tour " + cmd.tourId().value()));
-        Booking booking = Booking.request(BookingId.newId(), tour, cmd.customerId(), cmd.lines());
+        Booking booking = Booking.request(BookingId.newId(), tour, cmd.customerId(), cmd.paymentMethodToken(),
+                cmd.lines());
         String key = cmd.idempotencyKey();
         bookings.insert(booking, key, key == null ? null : cmd.fingerprint());
 

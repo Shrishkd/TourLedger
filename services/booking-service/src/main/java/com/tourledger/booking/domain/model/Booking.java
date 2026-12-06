@@ -15,6 +15,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.UUID;
 
 /**
  * Aggregate root: a booking reserves several suppliers together for one tour.
@@ -24,6 +25,9 @@ import java.util.Optional;
  *   <li>{@link #confirm()} succeeds only when <em>every</em> line is CONFIRMED.</li>
  *   <li>{@link #fail(String)} succeeds only when <em>no</em> line may still hold supplier inventory
  *       (HOLD_REQUESTED / HELD / CONFIRMED), i.e. all side effects were compensated.</li>
+ *   <li>Money follows the same rule (Phase 4): {@link #confirm()} needs the payment CAPTURED, and
+ *       {@link #fail(String)} is refused while customer money may be with us (charge requested, captured,
+ *       refund requested). A failed booking has either never taken money, been declined, or refunded it.</li>
  * </ul>
  * So the only reachable end states are "all confirmed" or "nothing held". The saga orchestrator drives the
  * transitions; the aggregate refuses any transition that would break the invariant, even if the saga has a bug.
@@ -40,24 +44,39 @@ public final class Booking {
     private final TourId tourId;
     private final CustomerId customerId;
     private final List<BookingLine> lines;
+    private final String paymentMethodToken;
     private BookingStatus status;
     private String failureReason;
+    private PaymentState payment;
+    private UUID paymentId;
+    private String paymentDeclineCode;
     private final long version;
 
-    private Booking(BookingId id, TourId tourId, CustomerId customerId, List<BookingLine> lines, long version) {
+    private Booking(BookingId id, TourId tourId, CustomerId customerId, String paymentMethodToken,
+                    List<BookingLine> lines, long version) {
         this.id = id;
         this.tourId = tourId;
         this.customerId = customerId;
+        this.paymentMethodToken = paymentMethodToken;
         this.lines = lines;
         this.status = BookingStatus.PENDING;
+        this.payment = PaymentState.NOT_REQUESTED;
         this.version = version;
     }
 
-    /** Factory for a new booking request. Validates every line against the tour itinerary. */
-    public static Booking request(BookingId id, Tour tour, CustomerId customerId, List<LineRequest> requests) {
+    /**
+     * Factory for a new booking request. Validates every line against the tour itinerary.
+     *
+     * @param paymentMethodToken opaque PSP token (card data never enters TourLedger), charged once every line is held
+     */
+    public static Booking request(BookingId id, Tour tour, CustomerId customerId, String paymentMethodToken,
+                                  List<LineRequest> requests) {
         Objects.requireNonNull(id, "id");
         Objects.requireNonNull(tour, "tour");
         Objects.requireNonNull(customerId, "customerId");
+        if (paymentMethodToken == null || paymentMethodToken.isBlank()) {
+            throw new DomainRuleViolation("a booking needs a payment method token");
+        }
         if (requests == null || requests.isEmpty()) {
             throw new DomainRuleViolation("a booking needs at least one supplier line");
         }
@@ -80,7 +99,7 @@ public final class Booking {
         // Multi-currency supplier contracts would need explicit FX postings (out of scope, see ADR-0008).
         requireSingleCurrency(lines.stream().flatMap(l -> java.util.stream.Stream.of(l.sellPrice(), l.cost())).toList());
 
-        return new Booking(id, tour.id(), customerId, lines, 0);
+        return new Booking(id, tour.id(), customerId, paymentMethodToken, lines, 0);
     }
 
     /**
@@ -88,10 +107,14 @@ public final class Booking {
      * {@code version} is the persisted version; the repository's UPDATE checks it (optimistic locking).
      */
     public static Booking rehydrate(BookingId id, TourId tourId, CustomerId customerId, BookingStatus status,
-                                    String failureReason, long version, List<BookingLine> lines) {
-        Booking booking = new Booking(id, tourId, customerId, new ArrayList<>(lines), version);
+                                    String failureReason, String paymentMethodToken, PaymentState payment,
+                                    UUID paymentId, String paymentDeclineCode, long version, List<BookingLine> lines) {
+        Booking booking = new Booking(id, tourId, customerId, paymentMethodToken, new ArrayList<>(lines), version);
         booking.status = status;
         booking.failureReason = failureReason;
+        booking.payment = payment;
+        booking.paymentId = paymentId;
+        booking.paymentDeclineCode = paymentDeclineCode;
         return booking;
     }
 
@@ -130,9 +153,47 @@ public final class Booking {
         if (!allLinesConfirmed()) {
             throw new DomainRuleViolation("booking %s cannot be confirmed: not every supplier line is confirmed".formatted(id));
         }
+        if (payment != PaymentState.CAPTURED) {
+            throw new DomainRuleViolation("booking %s cannot be confirmed: payment is %s".formatted(id, payment));
+        }
         transitionTo(BookingStatus.CONFIRMED);
     }
 
+    // ---------------------------------------------------------------- payment (driven by payment-service replies)
+
+    /** Every line is held: time to take the customer's money (the saga sends ChargeCustomer). */
+    public void requestCharge() {
+        requireStatus(BookingStatus.PENDING);
+        if (!allLinesHeld()) {
+            throw new DomainRuleViolation("booking %s: charge only once every supplier line is held".formatted(id));
+        }
+        transitionPayment(PaymentState.CHARGE_REQUESTED);
+    }
+
+    /** @return false if this capture was already recorded (duplicate reply) */
+    public boolean paymentCaptured(UUID capturedPaymentId) {
+        Objects.requireNonNull(capturedPaymentId, "paymentId");
+        if (payment == PaymentState.CAPTURED && capturedPaymentId.equals(paymentId)) {
+            return false;
+        }
+        transitionPayment(PaymentState.CAPTURED);
+        this.paymentId = capturedPaymentId;
+        return true;
+    }
+
+    public void paymentDeclined(String declineCode) {
+        transitionPayment(PaymentState.DECLINED);
+        this.paymentDeclineCode = declineCode;
+    }
+
+    /** Compensation: the money must go back before the booking may fail. */
+    public void requestRefund() {
+        transitionPayment(PaymentState.REFUND_REQUESTED);
+    }
+
+    public void paymentRefunded() {
+        transitionPayment(PaymentState.REFUNDED);
+    }
     // ---------------------------------------------------------------- compensation path
 
     /** Compensation: the hold/confirmation was cancelled at the supplier. Allowed while failing or cancelling. */
@@ -153,6 +214,9 @@ public final class Booking {
         if (!outstanding.isEmpty()) {
             throw new DomainRuleViolation("booking %s cannot fail yet: %d supplier line(s) still need compensation"
                     .formatted(id, outstanding.size()));
+        }
+        if (payment.mayHoldCustomerMoney()) {
+            throw new DomainRuleViolation("booking %s cannot fail yet: customer payment is %s".formatted(id, payment));
         }
         transitionTo(BookingStatus.FAILED);
         this.failureReason = reason;
@@ -244,6 +308,22 @@ public final class Booking {
         return Optional.ofNullable(failureReason);
     }
 
+    public String paymentMethodToken() {
+        return paymentMethodToken;
+    }
+
+    public PaymentState payment() {
+        return payment;
+    }
+
+    public Optional<UUID> paymentId() {
+        return Optional.ofNullable(paymentId);
+    }
+
+    public Optional<String> paymentDeclineCode() {
+        return Optional.ofNullable(paymentDeclineCode);
+    }
+
     public long version() {
         return version;
     }
@@ -259,6 +339,13 @@ public final class Booking {
         if (status != expected) {
             throw new DomainRuleViolation("booking %s must be %s but is %s".formatted(id, expected, status));
         }
+    }
+
+    private void transitionPayment(PaymentState target) {
+        if (!payment.canTransitionTo(target)) {
+            throw new IllegalStateTransitionException("payment of booking " + id, payment, target);
+        }
+        this.payment = target;
     }
 
     private void transitionTo(BookingStatus target) {
