@@ -168,6 +168,15 @@ sequenceDiagram
     B->>BDB: TX { lines RELEASED, booking FAILED, saga COMPENSATED, outbox BookingFailed }
 ```
 
+Implemented in Phase 3 ([ADR-0012](adr/0012-compensation-semantics.md)):
+- Every line that **may** hold is released: `HOLD_REQUESTED`, `HELD` and `CONFIRMED`. Over-releasing is free
+  (idempotent key); under-releasing leaks inventory.
+- The booking stays `PENDING` while releases are retried with backoff. It becomes `FAILED`, and `BookingFailed` is
+  written to the outbox, in **one** transaction, only when nothing is held any more.
+- Triggers and reason codes: `SUPPLIER_REJECTED`, `SUPPLIER_CONFIRM_REFUSED`, `SAGA_DEADLINE_EXCEEDED`.
+- After `compensation-max-attempts` the saga is parked in `NEEDS_ATTENTION`; an operator lists parked sagas
+  (`GET /api/v1/admin/sagas/needs-attention`) and resumes one (`POST /api/v1/admin/sagas/{id}/retry-compensation`).
+
 ### 5.3 Saga state machine (technical state, separate from booking status)
 
 ```mermaid
@@ -175,13 +184,15 @@ stateDiagram-v2
     [*] --> STARTED
     STARTED --> RESERVING
     RESERVING --> CHARGING: all lines HELD
+    STARTED --> COMPENSATING: deadline exceeded
     RESERVING --> COMPENSATING: a line REJECTED / deadline exceeded
     CHARGING --> CONFIRMING: PaymentCaptured
     CHARGING --> COMPENSATING: PaymentFailed
     CONFIRMING --> COMPLETED: all lines CONFIRMED
-    CONFIRMING --> COMPENSATING: confirm definitively rejected (adds RefundPayment)
+    CONFIRMING --> COMPENSATING: confirm refused / deadline exceeded (adds RefundPayment)
     COMPENSATING --> COMPENSATED: every line RELEASED / REJECTED, refund done
     COMPENSATING --> NEEDS_ATTENTION: compensation retries exhausted (alert a human)
+    NEEDS_ATTENTION --> COMPENSATING: operator retry-compensation
     COMPLETED --> [*]
     COMPENSATED --> [*]
 ```
@@ -200,7 +211,8 @@ stateDiagram-v2
 - Timeout budget: HTTP read timeout (2 s) × in-call retries (3) is far below the saga lease (30 s), so a slow call
   never outlives its lease.
 
-Full reasoning: [ADR-0001](adr/0001-orchestrated-saga.md), [ADR-0011](adr/0011-saga-execution-and-resilience.md).
+Full reasoning: [ADR-0001](adr/0001-orchestrated-saga.md), [ADR-0011](adr/0011-saga-execution-and-resilience.md),
+[ADR-0012](adr/0012-compensation-semantics.md).
 
 ---
 
@@ -217,12 +229,14 @@ Full reasoning: [ADR-0001](adr/0001-orchestrated-saga.md), [ADR-0011](adr/0011-s
 | Kafka → consumer side effect | `processed_event(event_id)` insert **in the same DB transaction** as the side effect, offset committed after | Effectively-once |
 | booking → supplier HTTP | Deterministic idempotency key per step + bounded retries | Effectively-once |
 | payment → PSP | Idempotency key forwarded to the PSP | Effectively-once (no double charge) |
-| Poison message | Retry topics with exponential backoff → DLT → replay tool | Nothing dropped silently |
+| Failing / poison message | Non-blocking retry topics (1 s, 10 s, 60 s) → DLT → `dead_letter` table → replay API | Nothing dropped silently |
 
-**Where Kafka's own exactly-once (transactions) is used:** only where a component *reads from Kafka and writes to
-Kafka* without a database in between (e.g. the DLT replay tool), plus `isolation.level=read_committed` on consumers.
-Kafka Connect's exactly-once source support (KIP-618) is evaluated in Phase 3 as an optimisation. Correctness never
-depends on it, because consumers are idempotent anyway. See [ADR-0009](adr/0009-delivery-semantics.md).
+**Where Kafka's own exactly-once is used:** idempotent producers everywhere and `isolation.level=read_committed` on
+consumers. Kafka transactions only help where a component *reads from Kafka and writes to Kafka* with no database in
+between; the DLT replay reads from a table, so it is publish-then-mark and relies on idempotent consumers
+([ADR-0013](adr/0013-consumer-retries-dlt-and-replay.md)). Kafka Connect's exactly-once source support (KIP-618) is
+**not enabled**: it would only remove duplicates after a Connect crash, which consumers already absorb, and it
+needs a transactional Connect setup. Correctness never depends on it. See [ADR-0009](adr/0009-delivery-semantics.md).
 
 ---
 
@@ -239,7 +253,9 @@ depends on it, because consumers are idempotent anyway. See [ADR-0009](adr/0009-
 | **2 Kafka brokers** die | Writes are refused (`NotEnoughReplicas`); outbox rows wait in Postgres | Durability over availability (a deliberate CP choice). Publishing resumes automatically |
 | **Debezium/Connect** down | WAL accumulates behind the replication slot; resumes from the last committed LSN | At-least-once; duplicates absorbed by idempotent consumers. `max_slot_wal_keep_size` caps disk use |
 | Consumer crashes after side effect, before offset commit | Message redelivered | `processed_event` insert was in the same TX as the side effect, so the duplicate is skipped |
-| **Poison message** | Retries with backoff, then DLT; alert fires | Replayed after fix; never silently dropped |
+| **Poison message** (undecodable) | Skips retries, goes straight to the DLT and the `dead_letter` table with its exact bytes | Inspected, replayed or discarded via the admin API; never silently dropped |
+| **Transient consumer failure** (e.g. unknown recipient) | Moves to retry topics (1 s, 10 s, 60 s) while the partition keeps flowing; then DLT | Replayed after the fix; other bookings are never blocked |
+| **Compensation cannot finish** (supplier keeps failing releases) | Retried with backoff, then saga parked in `NEEDS_ATTENTION`; booking stays `PENDING` | Never reported `FAILED` while a room may be held (G1); operator resumes with one idempotent call |
 | PSP **timeout** on charge | Payment `UNKNOWN`; status queried by idempotency key; never re-charged with a new key | No double charge (G3) |
 | Postgres down | Service readiness fails → gateway returns 503; nothing is acknowledged that wasn't persisted | RPO 0 for acknowledged requests |
 
@@ -304,10 +320,10 @@ TourLedger/
 | Phase | Scope | Status |
 |---|---|---|
 | 1 | Architecture, domain model, event catalogue, repo skeleton, local infra | ✅ |
-| 2 | booking-service + supplier-service, saga happy path | ⏳ |
-| 3 | Compensation, outbox + Debezium, idempotent consumers, retries, DLT + replay | ⏳ |
+| 2 | booking-service + supplier-service, saga happy path | ✅ |
+| 3 | Compensation, outbox + Debezium, idempotent consumers, retries, DLT + replay (notification-service consumer) | ✅ |
 | 4 | payment-service + ledger-service, double-entry, reconciliation | ⏳ |
-| 5 | Gateway, Keycloak JWT, Redis rate limiting, notification-service | ⏳ |
+| 5 | Gateway, Keycloak JWT, Redis rate limiting, notification-service (email adapter, cancellations) | ⏳ |
 | 6 | OpenTelemetry, Prometheus, Grafana, Tempo dashboards | ⏳ |
 | 7 | k6 load tests, chaos tests, results report | ⏳ |
 | 8 | Kubernetes + Helm, GitHub Actions CI/CD, final README | ⏳ |

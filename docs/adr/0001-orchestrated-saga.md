@@ -1,6 +1,7 @@
 # ADR-0001: Orchestrated saga for multi-supplier bookings
 
-- **Status:** Accepted (key format and execution details refined by [ADR-0011](0011-saga-execution-and-resilience.md))
+- **Status:** Accepted (key format and execution details refined by [ADR-0011](0011-saga-execution-and-resilience.md),
+  compensation by [ADR-0012](0012-compensation-semantics.md))
 - **Date:** 2026-12-06
 
 ## Context

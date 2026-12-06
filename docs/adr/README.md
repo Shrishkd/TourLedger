@@ -6,7 +6,7 @@ ADRs are immutable once accepted; a changed decision gets a new ADR that superse
 
 | # | Decision | Status |
 |---|---|---|
-| [0001](0001-orchestrated-saga.md) | Orchestrated saga for multi-supplier bookings | Accepted |
+| [0001](0001-orchestrated-saga.md) | Orchestrated saga for multi-supplier bookings | Accepted (refined by 0011, 0012) |
 | [0002](0002-transactional-outbox-with-debezium.md) | Transactional outbox, published by Debezium CDC | Accepted |
 | [0003](0003-avro-schema-registry.md) | Avro + Schema Registry, FULL_TRANSITIVE, in-app serialisation | Accepted |
 | [0004](0004-database-per-service.md) | Database per service (one Postgres server locally) | Accepted |
@@ -14,6 +14,8 @@ ADRs are immutable once accepted; a changed decision gets a new ADR that superse
 | [0006](0006-kafka-topology.md) | Kafka topology: KRaft x3, RF 3 / min ISR 2, key = bookingId | Accepted |
 | [0007](0007-saga-step-transports.md) | Sync HTTP to suppliers, async Kafka to payments, 202-Accepted API | Accepted |
 | [0008](0008-money-as-minor-units.md) | Money as `long` minor units; one currency per booking | Accepted |
-| [0009](0009-delivery-semantics.md) | At-least-once + idempotency everywhere ("effectively once") | Accepted |
+| [0009](0009-delivery-semantics.md) | At-least-once + idempotency everywhere ("effectively once") | Accepted (retries/DLT refined by 0013) |
 | [0010](0010-plain-jdbc-over-jpa.md) | Plain JDBC (JdbcClient) + explicit optimistic locking instead of JPA | Accepted |
 | [0011](0011-saga-execution-and-resilience.md) | Saga execution: leases + SKIP LOCKED, version fencing, unknown outcomes, layered retries | Accepted |
+| [0012](0012-compensation-semantics.md) | Compensation: release all that may hold, FAILED only when done, bounded retries then NEEDS_ATTENTION | Accepted |
+| [0013](0013-consumer-retries-dlt-and-replay.md) | Consumers: shared idempotency lib, non-blocking retry topics, dead letters in a table, replay API | Accepted |

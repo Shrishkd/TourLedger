@@ -25,15 +25,18 @@ event type would lose cross-type ordering: a consumer could see `BookingCancelle
 A *command* is an imperative request with exactly one handler (`ChargeCustomer`). Commands live in their own topic
 so their single consumer and its permissions are explicit.
 
-### Retry and dead-letter topics (Phase 3)
+### Retry and dead-letter topics (implemented in Phase 3, [ADR-0013](adr/0013-consumer-retries-dlt-and-replay.md))
 Per consuming service, so one consumer's poison message never blocks another's:
 
 ```
-<source-topic>.<consumer-service>.retry-1     (backoff 1 s)
-<source-topic>.<consumer-service>.retry-2     (backoff 10 s)
-<source-topic>.<consumer-service>.retry-3     (backoff 60 s)
-<source-topic>.<consumer-service>.dlt         (parked; alert; replay tool)
+<source-topic>.<consumer-service>.retry-0     (backoff 1 s)
+<source-topic>.<consumer-service>.retry-1     (backoff 10 s)
+<source-topic>.<consumer-service>.retry-2     (backoff 60 s)
+<source-topic>.<consumer-service>.dlt         (stored in the consumer's dead_letter table; admin replay API)
 ```
+
+e.g. `tourledger.booking.events.notification-service.retry-0`. Created by the consuming service at startup
+(same partitions and replication as the source). Poison messages (undecodable bytes) skip the retry topics.
 
 Note: non-blocking retry topics give up strict per-key ordering for the retried message. That is acceptable because
 every consumer is idempotent and state-machine guarded (a late `PaymentCaptured` for an already-failed saga is
@@ -79,7 +82,7 @@ detected and refunded). Ordering-critical consumers (the saga reply listener) us
 
 ---
 
-## 3. The outbox table (one per producing service, created in Phase 3)
+## 3. The outbox table (one per producing service; booking's created in Phase 3 by `V2__compensation_and_outbox.sql`)
 
 ```sql
 CREATE TABLE outbox (
@@ -106,6 +109,19 @@ Connect; and Connect needs no Avro plugins. See [ADR-0002](adr/0002-transactiona
 
 Connector config: [`infra/debezium/connectors/booking-outbox.json`](../infra/debezium/connectors/booking-outbox.json).
 Rows are purged by a retention job (kept 7 days for audit and debugging), not deleted in the same transaction.
+The whole relay path (Flyway publication + grant → Debezium → EventRouter → Kafka, byte-identical payload, `id` and
+`eventType` headers) is verified by the opt-in `OutboxDebeziumE2E` test (`mvn -Pe2e …`), using the committed
+connector JSON and Postgres init script.
+
+### Consumer-side tables (every consuming service, provided by `libs/messaging`)
+
+| Table | Key | Purpose |
+|---|---|---|
+| `processed_event` | `(event_id, consumer)` | Idempotent consumer: inserted in the same transaction as the side effect; a conflict means "already done" |
+| `dead_letter` | `id`; unique `(dlt_topic, dlt_partition, dlt_offset)` | Messages that exhausted retries or were poison: exact bytes + headers + error, status `PARKED → REPLAYED / DISCARDED` |
+
+A replayed message carries the header `tourledger-replay-of: <deadLetterId>`; if it fails again, the new dead letter
+links to the old one (`replay_of`).
 
 ---
 

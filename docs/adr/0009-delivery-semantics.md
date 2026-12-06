@@ -1,6 +1,7 @@
 # ADR-0009: At-least-once delivery + idempotency everywhere ("effectively once")
 
-- **Status:** Accepted
+- **Status:** Accepted (retry, DLT and replay design refined by [ADR-0013](0013-consumer-retries-dlt-and-replay.md):
+  replay is publish-then-mark with idempotent consumers, not a Kafka transaction)
 - **Date:** 2026-12-06
 
 ## Context
@@ -19,7 +20,8 @@ call **HTTP**, which Kafka transactions cannot include. Pretending otherwise is 
 3. **Kafka EOS is used where it applies:**
    - Idempotent producers everywhere (no broker-level duplicates from producer retries).
    - `isolation.level=read_committed` on consumers.
-   - Kafka transactions for Kafka-to-Kafka processing (DLT replay tool).
+   - Kafka transactions for Kafka-to-Kafka processing. (The DLT replay reads from a DB table, so it is
+     publish-then-mark instead; see ADR-0013.)
    - Kafka Connect exactly-once **source** support (KIP-618) for Debezium is evaluated in Phase 3 as an
      optimisation that reduces duplicates. **Correctness never depends on it.**
 4. **Retries with exponential backoff, then DLT** per consumer group; a replay tool re-publishes DLT messages after a fix.
@@ -35,7 +37,7 @@ call **HTTP**, which Kafka transactions cannot include. Pretending otherwise is 
 - ➕ Correct under every crash/redelivery combination; easy to reason about ("duplicates are allowed, double effects are not").
 - ➕ Works across Kafka, DB and HTTP uniformly.
 - ➖ `processed_event` tables grow and need TTL purging (older than topic retention + safety margin).
-- ➖ Every new consumer must follow the pattern (provided as a shared base class / annotation in Phase 3, and tested).
+- ➖ Every new consumer must follow the pattern (provided by the shared `libs/messaging` module in Phase 3, and tested).
 
 ## How to defend it
 > "Kafka's exactly-once covers read-process-write *within Kafka*. My consumers write to Postgres and call HTTP, so I
