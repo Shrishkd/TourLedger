@@ -50,6 +50,9 @@ spring:
       "[mail.smtp.starttls.enable]": ${SMTP_STARTTLS:false}
 
 tourledger:
+  messaging:
+    processed-events:
+      retention: 30d          # dedupe markers outlive Kafka retention, retry topics and DLT replays (ADR-0013)
   kafka:
     partitions: 12                          # retry/DLT topics mirror the source topic's partition count
     replication-factor: 3
@@ -76,7 +79,7 @@ management:
   endpoints:
     web:
       exposure:
-        include: health,info,metrics
+        include: health,info,metrics,prometheus
   endpoint:
     health:
       probes:

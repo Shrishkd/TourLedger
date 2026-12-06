@@ -19,6 +19,7 @@ import org.testcontainers.kafka.KafkaContainer;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.boot.test.autoconfigure.actuate.observability.AutoConfigureObservability;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.client.TestRestTemplate;
 import org.springframework.context.annotation.Import;
@@ -49,8 +50,10 @@ import static org.awaitility.Awaitility.await;
         "tourledger.notification.retry.delay-ms=200",
         "tourledger.notification.retry.multiplier=2",
         "tourledger.notification.retry.max-delay-ms=1000",
-        "tourledger.notification.dispatch-interval=200ms"
+        "tourledger.notification.dispatch-interval=200ms",
+        "management.otlp.tracing.export.enabled=false"
 })
+@AutoConfigureObservability
 @Import(TestcontainersConfiguration.class)
 class BookingEventsConsumerIT {
 
@@ -102,6 +105,12 @@ class BookingEventsConsumerIT {
         assertThat(sent.get(0).get("subject").asText()).contains("is confirmed");
         assertThat(jdbc.sql("SELECT count(*) FROM processed_event WHERE event_id = :id").param("id", eventId)
                 .query(Long.class).single()).isEqualTo(1L);
+
+        // Phase 6 (ADR-0019): sends are observed by type and outcome, the backlog is a gauge
+        await().atMost(Duration.ofSeconds(20)).untilAsserted(() -> assertThat(rest.getForObject("/actuator/prometheus", String.class))
+                .containsPattern("tourledger_notifications_send_seconds_count\\{[^}]*outcome=\"sent\"[^}]*type=\"BOOKING_CONFIRMED\"")
+                .containsPattern("tourledger_notifications\\{[^}]*status=\"FAILED\"")
+                .contains("tourledger_notifications_pending_oldest_age_seconds", "tourledger_dead_letters_parked"));
     }
 
     @Test
