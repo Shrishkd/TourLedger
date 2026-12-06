@@ -339,16 +339,65 @@ Phase 7 turns each row into an automated chaos test.
 
 ---
 
-## 9. Observability (Phase 6)
+## 9. Observability (Phase 6, [ADR-0019](adr/0019-observability.md))
 
-- **Traces**: OpenTelemetry Java agent → OTel Collector → Tempo. Trace context crosses the async hop by storing
-  `traceparent` in the outbox row; Debezium copies it into a Kafka header; the consumer continues the same trace.
-  **One trace = one booking across every service.**
-- **Metrics**: Micrometer → Prometheus. Business metrics: `saga_started_total`, `saga_completed_total{outcome}`,
-  `saga_duration_seconds`, `compensation_total{reason}`, `supplier_call_duration_seconds{type}`,
-  `ledger_trial_balance_minor` (must always be 0), consumer lag.
-- **Logs**: JSON, with `traceId`, `bookingId`, `sagaId` in MDC.
-- **Grafana**: throughput, p99 latency, saga success vs compensation rate, consumer lag, circuit breaker state.
+```mermaid
+flowchart LR
+    subgraph Services["services (Micrometer Observation + OTel bridge, libs/observability)"]
+        GW[api-gateway] --> BK[booking]
+        BK --> SUP[supplier]
+        BK -. "outbox row: traceparent" .-> DBZ[Debezium]
+        DBZ -. "Kafka header: traceparent" .-> PAY[payment]
+        PAY -. "outbox → header" .-> BK
+        PAY -. "outbox → header" .-> LED[ledger]
+        BK -. "outbox → header" .-> NOT[notification]
+    end
+    Services -- "OTLP/HTTP spans" --> COL[OTel Collector<br/>tail sampling]
+    COL --> TEMPO[Tempo]
+    TEMPO -- "service graph,<br/>span metrics" --> PROM[Prometheus<br/>exemplars + alert rules]
+    PROM -- "scrape /actuator/prometheus" --> Services
+    GRAF[Grafana] --> PROM
+    GRAF --> TEMPO
+```
+
+- **Traces.** One trace follows a booking through every service:
+  - **Across the outbox:** `OutboxWriter` stores the current W3C `traceparent`/`tracestate` in the outbox row.
+    Debezium copies them into Kafka headers, and Spring Kafka's listener observation continues the trace.
+  - **Across threads:** the saga executor, the parallel supplier-call pool and Boot's `@Async` executor carry the
+    context.
+  - **Spans:** `saga run` → `saga reserving` → `http put /api/v1/holds/{holdKey}` …, `psp charge`,
+    `send booking_confirmed`. The ids (booking, saga, idempotency key, correlation id) are span attributes.
+  - **Sampling:** services sample 100%; the collector keeps every error trace, every trace slower than 1 s, and a
+    configurable share of the rest.
+- **Metrics.** Prometheus format, with common tags `application` and `env`, histogram buckets and exemplars.
+
+  | Area | Metrics |
+  |---|---|
+  | Saga | `tourledger_saga_step_seconds{step,result}`, `tourledger_saga_outcomes_total{outcome,reason}`, `tourledger_saga_duration_seconds{outcome}` (SLO buckets), `tourledger_sagas{status}`, `tourledger_sagas_oldest_pending_age_seconds`, `tourledger_sagas_overdue_seconds` |
+  | Payments | `tourledger_psp_calls_seconds{operation,outcome}`, `tourledger_payments_pending{kind}`, `tourledger_payments_pending_oldest_age_seconds{kind}` |
+  | Ledger | `tourledger_ledger_events_total{event,result}`, `tourledger_ledger_reconciliation_discrepancies`, `tourledger_ledger_reconciliation_age_seconds` |
+  | Notifications | `tourledger_notifications_send_seconds{type,outcome}`, `tourledger_notifications{status}`, `tourledger_notifications_pending_oldest_age_seconds` |
+  | Messaging (all consumers) | `tourledger_dead_letters_parked`, `spring_kafka_listener_seconds`, `spring_kafka_template_seconds` |
+  | Gateway | `tourledger_gateway_rate_limiter_redis_up` (fail-open limiter actually on?) |
+  | Platform | `http_server_requests_seconds`, `http_client_requests_seconds` (supplier calls by URI template), JVM, Hikari, Resilience4j |
+
+  Counters count committed facts only. State gauges are read from the tables, so they survive restarts and are equal
+  on every replica (aggregate with `max`).
+- **Logs.** Every line carries `[traceId,spanId,correlationId]`. The gateway's `X-Correlation-Id` is also the span
+  attribute `correlation.id`.
+- **Alerts** (`infra/observability/prometheus/alerts.yml`) are on symptoms:
+  - **Page:** NEEDS_ATTENTION sagas, a customer waiting more than 5 min, stalled saga runners, a payment with an
+    unknown outcome for more than 5 min, reconciliation discrepancies, a service down, 5xx above 5%.
+  - **Ticket:** parked dead letters, failed notifications, reconciliation not run, the booking SLO burning, rate
+    limiting off (gateway's Redis unreachable, fail open).
+- **Grafana** ("TourLedger – Overview") answers the on-call questions top-down:
+  - are customers and money OK (six stat tiles);
+  - bookings: outcomes, request→answer p50/p95/p99, step latency, supplier calls;
+  - payments: PSP outcomes and latency, pending money;
+  - ledger, notifications, Kafka;
+  - HTTP.
+
+  Latency panels show exemplars that open the trace. Tempo's service map is built from the spans.
 
 ---
 
@@ -360,7 +409,9 @@ TourLedger/
 ├── pom.xml                      # Maven parent (Java 21, Spring Boot 3.5, Spring Cloud 2025.0)
 ├── libs/
 │   ├── shared-kernel/           # Money, WorkingDayCalendar (zero dependencies)
-│   └── event-schemas/           # Avro schemas = the event catalogue as code
+│   ├── event-schemas/           # Avro schemas = the event catalogue as code
+│   ├── messaging/               # outbox writer (+ trace context), idempotency, dead letters + replay
+│   └── observability/           # telemetry conventions: tracing/metrics defaults, correlation id, context propagation
 ├── services/
 │   ├── api-gateway/
 │   ├── booking-service/         # domain / application(ports, services, saga) / adapter(in, out)
@@ -371,7 +422,9 @@ TourLedger/
 ├── infra/
 │   ├── kafka/create-topics.sh
 │   ├── postgres/init/           # one database + role per service
-│   └── debezium/                # outbox connector configs + registration script
+│   ├── debezium/                # outbox connector configs + registration script
+│   ├── keycloak/                # realm import (roles, demo users, API audience)
+│   └── observability/           # OTel Collector, Tempo, Prometheus (+ alert rules), Grafana provisioning + dashboard
 └── docs/
     ├── architecture.md          # this file
     ├── domain-model.md
@@ -388,6 +441,6 @@ TourLedger/
 | 3 | Compensation, outbox + Debezium, idempotent consumers, retries, DLT + replay (notification-service consumer) | ✅ |
 | 4 | payment-service + ledger-service, saga CHARGING step, double-entry, reconciliation, payouts | ✅ |
 | 5 | Gateway (Keycloak JWT, identity headers, Redis rate limiting, correlation id), customer cancellations, SMTP e-mail | ✅ |
-| 6 | OpenTelemetry, Prometheus, Grafana, Tempo dashboards | ⏳ |
+| 6 | OpenTelemetry traces across the outbox, business metrics, Prometheus alerts, Grafana + Tempo | ✅ |
 | 7 | k6 load tests, chaos tests, results report | ⏳ |
 | 8 | Kubernetes + Helm, GitHub Actions CI/CD, final README | ⏳ |

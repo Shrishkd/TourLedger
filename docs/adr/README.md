@@ -24,3 +24,4 @@ ADRs are immutable once accepted; a changed decision gets a new ADR that superse
 | [0016](0016-edge-authentication-and-identity-propagation.md) | Keycloak JWTs validated once at the gateway; identity forwarded as headers (spoof-proof), tokens never forwarded; ownership checked in services | Accepted |
 | [0017](0017-rate-limiting.md) | Redis token buckets per customer at the gateway, tighter for booking writes, failing open | Accepted |
 | [0018](0018-customer-cancellation.md) | Cancellation: quote fixed at request, booking's saga reopened, partial refund, ledger reversal with signed supplier obligations | Accepted |
+| [0019](0019-observability.md) | Observability: one trace per booking across the outbox (traceparent → Debezium header), bounded business metrics, tail sampling, symptom-based alerts | Accepted |

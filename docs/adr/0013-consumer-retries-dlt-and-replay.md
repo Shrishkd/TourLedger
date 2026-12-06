@@ -59,7 +59,7 @@ a replay tool. Implementing it raises concrete questions:
   consumer is idempotent and state-machine guarded.
 - ➖ Retry topics multiply topic count (4 extra topics per consumer per source topic).
 - ➖ Replaying to the source topic re-delivers to every consumer group; correctness relies on point 1.
-- ➖ `processed_event` and `dead_letter` grow and need purging (`ProcessedEvents.purgeOlderThan`, scheduled from Phase 6).
+- ➖ `processed_event` and `dead_letter` grow and need purging (`ProcessedEvents.purgeOlderThan`, scheduled from Phase 6). *Done in Phase 6: `ProcessedEventsRetentionJob`, 30 days; parked dead letters are a gauge + alert (ADR-0019).*
 
 ## How to defend it
 > "Retries are non-blocking: a failing message moves to a retry topic so the rest of the partition keeps flowing,

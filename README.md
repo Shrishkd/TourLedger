@@ -5,14 +5,16 @@ be fully compensated**, and every cent is recorded in a **double-entry ledger**.
 load and chaos) distributed-systems fundamentals: sagas, the transactional outbox, CDC, idempotency, schema evolution,
 resilience and observability.
 
-> **Status: Phase 5 of 8.** The booking saga holds suppliers, **charges the customer** through payment-service
+> **Status: Phase 6 of 8.** The booking saga holds suppliers, **charges the customer** through payment-service
 > (async Kafka commands, a simulated PSP with fault injection, unknown outcomes resolved by status lookup, never by
 > charging twice), confirms, or compensates and **refunds**. Customers can **cancel** a confirmed booking: the quote
 > is fixed on supplier working-day deadlines, the customer gets a partial refund, every supplier line is released and
 > the ledger books the reversal. Every cent lands in an **append-only double-entry ledger** whose balance is enforced
 > by the database and reconciled daily. Everything sits behind an **API gateway** that validates **Keycloak JWTs**,
 > forwards a spoof-proof identity, rate-limits per customer in **Redis**, and customers get real **e-mail**
-> (Mailpit locally). See the [roadmap](#roadmap).
+> (Mailpit locally). **One OpenTelemetry trace follows a booking through all six services, across the outbox and
+> Kafka**. Business metrics, exemplars, symptom-based alerts and a Grafana dashboard answer "are customers and money
+> OK?". See the [roadmap](#roadmap).
 
 ## Guarantees
 
@@ -85,6 +87,8 @@ docker run --rm -v "$PWD":/workspace -w /workspace maven:3.9-eclipse-temurin-21 
 | Keycloak (admin `admin/admin`, realm `tourledger`) | http://localhost:8180 |
 | Mailpit (inbox for every e-mail the platform sends) | http://localhost:8025 |
 | API gateway (the only public entry point, from Phase 5) | http://localhost:8080 |
+| Grafana (`--profile observability`, dashboard "TourLedger – Overview") | http://localhost:3000 |
+| Prometheus (alerts at `/alerts`) | http://localhost:9090 |
 
 Stop with `docker compose down` (add `-v` to wipe the database volume).
 
@@ -216,6 +220,31 @@ for i in $(seq 1 15); do curl -s -o /dev/null -w '%{http_code} ' -X POST -H "Aut
 Services still listen on their own ports for local debugging; behind the gateway they trust `X-Customer-Id` /
 `X-User-Roles` (in Kubernetes a NetworkPolicy makes the gateway their only caller, Phase 8).
 
+### Try the observability stack (Phase 6)
+
+```bash
+# OTel Collector + Tempo + Prometheus + Grafana (~1.5 GB). Services export traces to localhost:4318 by default.
+docker compose --profile observability up -d
+
+# Run the services on the host as before. Save the Phase 2 booking body (the JSON after -d) as booking.json, then
+# book through the gateway with your own trace id and correlation id:
+TRACE=$(openssl rand -hex 16)
+curl -s -X POST localhost:8080/api/v1/bookings -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -H "traceparent: 00-$TRACE-$(openssl rand -hex 8)-01" -H 'X-Correlation-Id: ticket-4711' -d @booking.json
+echo "Grafana → Explore → Tempo → TraceQL:  { trace:id = \"$TRACE\" }   or   { span.correlation.id = \"ticket-4711\" }"
+# The trace: gateway → booking request → saga run → supplier holds → ChargeCustomer (outbox → Debezium → Kafka)
+#   → payment listener → psp charge → PaymentCaptured → booking listener → confirm → BookingConfirmed → ledger, notification.
+
+# Metrics: http://localhost:3000 → TourLedger → "TourLedger – Overview". Click an exemplar dot on a latency panel to
+# open that request's trace. Alert rules: http://localhost:9090/alerts. Raw metrics of a service:
+curl -s localhost:8101/actuator/prometheus | grep '^tourledger_'
+# Make the PSP flaky (PUT /api/v1/admin/psp-simulation) and watch tourledger_psp_calls{outcome="unknown"} and the
+# "Oldest unknown payment" tile; park a saga and watch SagaNeedsAttention fire.
+```
+
+Production sampling is a collector setting, not a code change: `TRACE_SAMPLE_PERCENT=10 docker compose ...` keeps
+every error and slow trace plus 10% of the rest.
+
 The whole outbox path can also be checked without compose, against a real Debezium in Testcontainers
 (~2.5 GB of Docker memory):
 
@@ -228,9 +257,10 @@ The whole outbox path can also be checked without compose, against a real Debezi
 ```
 libs/shared-kernel      Money, WorkingDayCalendar (no dependencies)
 libs/event-schemas      Avro schemas = event catalogue as code (+ convention tests)
-libs/messaging          outbox writer, idempotent consumer (processed_event), dead-letter store, replay + admin API
+libs/messaging          outbox writer (+ trace context), idempotent consumer, dead-letter store, replay + admin API
+libs/observability      telemetry conventions: tracing/metrics defaults, correlation id, context propagation, DB gauges
 services/*              six Spring Boot services, hexagonal packages (domain / application / adapter)
-infra/                  topic script, Postgres init, Debezium connector configs
+infra/                  topic script, Postgres init, Debezium connectors, Keycloak realm, observability stack configs
 docs/                   architecture, domain model, event catalogue, ADRs
 ```
 
@@ -366,6 +396,57 @@ docs/                   architecture, domain model, event catalogue, ADRs
   - When the payment reply's own update fenced off that run, the saga sat idle for the whole 30 s lease.
   - The runner now runs once more after such a kick.
 
+## What Phase 6 delivers
+
+- **One trace per booking, across the outbox** ([ADR-0019](docs/adr/0019-observability.md)):
+  - Micrometer Observation + the OpenTelemetry bridge, exported over OTLP to an OTel Collector, then Tempo.
+  - The outbox row stores the W3C `traceparent`; Debezium makes it a Kafka header; the listener continues the
+    trace.
+  - The saga executor, the parallel supplier-call pool and Boot's `@Async` executor carry the context to their
+    threads.
+  - Spans: `saga run` → `saga reserving` → supplier HTTP calls, `psp charge`, `send booking_confirmed`. Ids are span
+    attributes.
+- **Tail sampling in the collector**: keep every error trace, every trace slower than 1 s, and a configurable share
+  of the rest. Services always sample 100%.
+- **Business metrics, bounded**:
+  - saga step latency, outcomes by reason, and request→answer time with SLO buckets;
+  - sagas per status, the longest-waiting customer, stalled runners;
+  - PSP calls by operation and outcome (including `unknown`), pending money;
+  - ledger facts vs duplicates, reconciliation discrepancies and age;
+  - notifications; parked dead letters in every consumer; the rate limiter's Redis availability.
+
+  How they are built:
+  - Counters count **committed** facts only.
+  - Gauges are read from the tables (restart-proof, the same on every replica).
+  - No ids are used as tags.
+- **Histograms with exemplars** for HTTP, Kafka and all `tourledger.*` timers: any percentile across instances, and
+  one click from a slow bucket to its trace.
+- **12 alert rules on symptoms** (`infra/observability/prometheus/alerts.yml`, validated with promtool):
+  - Page: NEEDS_ATTENTION, a customer waiting more than 5 min, stalled runners, a payment with an unknown outcome,
+    reconciliation discrepancies, service down, 5xx.
+  - Ticket: dead letters, failed notifications, reconciliation not run, SLO burn, rate limiting off.
+- **Grafana provisioned as code**:
+  - data sources with trace↔metric links and Tempo's service map;
+  - the "TourLedger – Overview" dashboard, top-down from "are customers and money OK?".
+- **Correlation id** (from the gateway) in every log line and as the span attribute `correlation.id`.
+- **`libs/observability`**, so every service gets the same conventions from one dependency, overridable per service.
+- **Tests**:
+  - booking IT: the client's trace id is on `BookingRequested` (request thread), `ChargeCustomer` (saga executor) and
+    `BookingConfirmed` (the run kicked by the Kafka reply);
+  - payment IT: a command's trace continues through the listener, the kick and the PSP call into `PaymentCaptured`;
+  - gateway IT: the trace reaches the backend; Redis down → `redis_up 0`;
+  - every service IT scrapes `/actuator/prometheus`;
+  - ArchUnit keeps Micrometer and OpenTelemetry out of the domain.
+- **Smoke-tested on the real stack**:
+  - a running service's spans reached Tempo through the collector, with the right parent and `correlation.id`;
+  - Prometheus scraped it and stored exemplars;
+  - Grafana provisioning loaded.
+- **Found on the way**:
+  - New payments were raced by the recovery poller, which lost the command's trace and wasted a claim. They now have
+    a kick grace.
+  - The dead-letter replay template's legacy metrics clashed with Prometheus; it is observed now.
+  - `processed_event` markers are now purged (30 days), as promised in ADR-0013.
+
 ## Roadmap
 
 | Phase | Scope | Status |
@@ -375,6 +456,6 @@ docs/                   architecture, domain model, event catalogue, ADRs
 | 3 | Compensation, outbox + Debezium, idempotent consumers, retries, DLT + replay | ✅ |
 | 4 | payment-service + ledger-service, CHARGING step, double-entry, reconciliation, payouts | ✅ |
 | 5 | Gateway (Keycloak JWT, identity headers, Redis rate limiting), customer cancellations, real e-mail | ✅ |
-| 6 | OpenTelemetry, Prometheus, Grafana, Tempo dashboards | ⏳ |
+| 6 | One trace per booking across the outbox, business metrics + exemplars, alerts, Grafana + Tempo | ✅ |
 | 7 | k6 load tests (target ≥ 1,000 bookings/s), chaos tests, results report | ⏳ |
 | 8 | Kubernetes + Helm, GitHub Actions CI/CD, final polish | ⏳ |

@@ -56,7 +56,7 @@ that a design must answer before code is written:
 - ➕ Each trigger is covered by an integration test (rejection, refused confirm, release retried through 7 × 503,
   parked after N failures then retried by an operator).
 - ➖ Customers can wait longer for a `FAILED` answer while releases are retried. They see `PENDING` meanwhile.
-- ➖ `NEEDS_ATTENTION` needs an alert and a runbook (Phase 6: metric `saga_needs_attention` + alert rule).
+- ➖ `NEEDS_ATTENTION` needs an alert and a runbook (Phase 6: metric `saga_needs_attention` + alert rule). *Done in Phase 6: `tourledger_sagas{status="NEEDS_ATTENTION"}` and the `SagaNeedsAttention` page, ADR-0019.*
 - ➖ A booking that is `PENDING` with a `COMPENSATING` saga is an intermediate state readers must understand.
 
 ## How to defend it

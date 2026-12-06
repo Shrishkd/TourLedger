@@ -55,7 +55,7 @@ each replica its own limit.
   - reads have their own budget.
 
   With Redis unreachable, five writes in a row with burst 1 all pass, and readiness stays UP.
-- ➖ While Redis is down, there is no rate limiting at all. Alert on Redis availability (Phase 6 dashboards).
+- ➖ While Redis is down, there is no rate limiting at all. Alert on Redis availability (Phase 6 dashboards). *Done in Phase 6: gauge `tourledger_gateway_rate_limiter_redis_up` (background PING) and alert `RateLimiterDisabled`, ADR-0019.*
 - ➖ Unauthenticated requests are rejected by security before the limiter runs, so a flood of invalid tokens is only
   bounded by JWT validation cost (cheap, local) and the ingress limits.
 
