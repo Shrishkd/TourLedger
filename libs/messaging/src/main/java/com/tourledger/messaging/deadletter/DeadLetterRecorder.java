@@ -48,10 +48,15 @@ public class DeadLetterRecorder {
                 dltRecord.partition(), dltRecord.offset(), dltRecord.key(), dltRecord.value(), business,
                 firstNonNull(text(dltRecord, "id"), text(dltRecord, "eventId")),
                 text(dltRecord, "eventType"),
-                // the cause is the real error; the outer exception is Spring's ListenerExecutionFailedException
+                // the cause is the real error; the outer exception is Spring's ListenerExecutionFailedException.
+                // Non-blocking retry topics write kafka_exception-*, a plain DeadLetterPublishingRecoverer (blocking
+                // retries) writes kafka_dlt-exception-*: accept both.
                 firstNonNull(text(dltRecord, KafkaHeaders.EXCEPTION_CAUSE_FQCN),
-                        text(dltRecord, KafkaHeaders.EXCEPTION_FQCN)),
-                text(dltRecord, KafkaHeaders.EXCEPTION_MESSAGE),
+                        text(dltRecord, KafkaHeaders.DLT_EXCEPTION_CAUSE_FQCN),
+                        text(dltRecord, KafkaHeaders.EXCEPTION_FQCN),
+                        text(dltRecord, KafkaHeaders.DLT_EXCEPTION_FQCN)),
+                firstNonNull(text(dltRecord, KafkaHeaders.EXCEPTION_MESSAGE),
+                        text(dltRecord, KafkaHeaders.DLT_EXCEPTION_MESSAGE)),
                 DeadLetterStatus.PARKED, clock.instant(), null, 0,
                 replayOf == null ? null : UUID.fromString(replayOf), null);
         if (store.save(letter)) {
@@ -70,7 +75,12 @@ public class DeadLetterRecorder {
         return h == null || h.value() == null ? null : new String(h.value(), StandardCharsets.UTF_8);
     }
 
-    private static String firstNonNull(String a, String b) {
-        return a != null ? a : b;
+    private static String firstNonNull(String... candidates) {
+        for (String c : candidates) {
+            if (c != null) {
+                return c;
+            }
+        }
+        return null;
     }
 }

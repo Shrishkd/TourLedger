@@ -14,6 +14,7 @@
     { "name": "cost", "type": "com.tourledger.events.common.Money", "doc": "What the agency owes the supplier for this line." },
     { "name": "sellPrice", "type": "com.tourledger.events.common.Money", "doc": "What the customer pays for this line." },
     { "name": "supplierReference", "type": ["null", "string"], "default": null, "doc": "Supplier confirmation number, once confirmed." },
-    { "name": "cancellationDeadline", "type": ["null", { "type": "int", "logicalType": "date" }], "default": null, "doc": "Last free-cancellation day, computed on the supplier's working-day calendar." }
+    { "name": "cancellationDeadline", "type": ["null", { "type": "int", "logicalType": "date" }], "default": null, "doc": "Last free-cancellation day, computed on the supplier's working-day calendar." },
+    { "name": "supplierCountry", "type": ["null", "string"], "default": null, "doc": "ISO-3166 country of the supplier (added in Phase 4, optional so the change is FULL_TRANSITIVE compatible). Ledger schedules payouts on this country's working days." }
   ]
 }

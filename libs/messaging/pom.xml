@@ -14,8 +14,9 @@
     <artifactId>messaging</artifactId>
     <name>TourLedger :: Messaging</name>
     <description>
-        Consumer-side plumbing every Kafka consumer must use (ADR-0009, ADR-0013): idempotency guard
-        (processed_event), dead-letter store and replay tool with an admin API. Spring Boot auto-configuration.
+        Kafka plumbing shared by every service (ADR-0002, ADR-0009, ADR-0013): transactional outbox writer (producers),
+        idempotency guard (processed_event), dead-letter store and replay tool with an admin API (consumers).
+        Spring Boot auto-configuration.
         Technical infrastructure only: no domain types, so it does not widen the shared kernel.
     </description>
 
@@ -39,6 +40,12 @@
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-web</artifactId>
+        </dependency>
+        <!-- Producer side (outbox): only active in services that have the serializer and enable the outbox -->
+        <dependency>
+            <groupId>io.confluent</groupId>
+            <artifactId>kafka-avro-serializer</artifactId>
+            <optional>true</optional>
         </dependency>
 
         <dependency>
