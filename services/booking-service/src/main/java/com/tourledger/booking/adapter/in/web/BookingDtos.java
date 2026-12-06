@@ -82,12 +82,12 @@ final class BookingDtos {
     }
 
     /** Exposed for transparency and demos: operators can see why a booking is still PENDING. */
-    record SagaResponse(UUID sagaId, String status, int attempt, Instant nextAttemptAt, Instant deadlineAt,
-                        String lastError) {
+    record SagaResponse(UUID sagaId, UUID bookingId, String status, int attempt, Instant nextAttemptAt,
+                        Instant deadlineAt, String lastError, String compensationReason) {
 
         static SagaResponse from(SagaInstance s) {
-            return new SagaResponse(s.sagaId(), s.status().name(), s.attempt(), s.nextAttemptAt(), s.deadlineAt(),
-                    s.lastError());
+            return new SagaResponse(s.sagaId(), s.bookingId().value(), s.status().name(), s.attempt(),
+                    s.nextAttemptAt(), s.deadlineAt(), s.lastError(), s.compensationReason());
         }
     }
 

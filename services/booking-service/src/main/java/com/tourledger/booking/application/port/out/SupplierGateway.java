@@ -17,6 +17,12 @@ public interface SupplierGateway {
 
     ConfirmOutcome confirm(String holdKey, SupplierType supplierType);
 
+    /**
+     * Compensation. Idempotent and safe for ANY state: releasing a hold the supplier never saw leaves a tombstone
+     * there, so a hold request still in flight cannot reserve anything afterwards.
+     */
+    ReleaseOutcome release(String holdKey, SupplierType supplierType);
+
     record HoldRequest(SupplierType supplierType, String supplierId, String productCode, LocalDate serviceDate,
                        int quantity) {
 
@@ -46,6 +52,15 @@ public interface SupplierGateway {
         }
 
         record Unknown(String cause) implements ConfirmOutcome {
+        }
+    }
+
+    /** There is no "refused" for a release: any definitive answer means the supplier holds nothing for us. */
+    sealed interface ReleaseOutcome {
+        record Released(String finalStatus) implements ReleaseOutcome {
+        }
+
+        record Unknown(String cause) implements ReleaseOutcome {
         }
     }
 }

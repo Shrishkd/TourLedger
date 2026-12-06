@@ -27,6 +27,7 @@ class JdbcSagaRepository implements SagaRepository {
             rs.getTimestamp("next_attempt_at").toInstant(),
             rs.getTimestamp("deadline_at").toInstant(),
             rs.getString("last_error"),
+            rs.getString("compensation_reason"),
             rs.getLong("version"));
 
     private final JdbcClient jdbc;
@@ -39,8 +40,8 @@ class JdbcSagaRepository implements SagaRepository {
     public void insert(SagaInstance s) {
         jdbc.sql("""
                         INSERT INTO saga_instance (saga_id, booking_id, status, attempt, next_attempt_at, deadline_at,
-                                                   last_error, version)
-                        VALUES (:sagaId, :bookingId, :status, :attempt, :next, :deadline, :lastError, :version)
+                                                   last_error, compensation_reason, version)
+                        VALUES (:sagaId, :bookingId, :status, :attempt, :next, :deadline, :lastError, :reason, :version)
                         """)
                 .param("sagaId", s.sagaId())
                 .param("bookingId", s.bookingId().value())
@@ -49,6 +50,7 @@ class JdbcSagaRepository implements SagaRepository {
                 .param("next", Timestamp.from(s.nextAttemptAt()))
                 .param("deadline", Timestamp.from(s.deadlineAt()))
                 .param("lastError", s.lastError())
+                .param("reason", s.compensationReason())
                 .param("version", s.version())
                 .update();
     }
@@ -69,13 +71,14 @@ class JdbcSagaRepository implements SagaRepository {
         int rows = jdbc.sql("""
                         UPDATE saga_instance
                            SET status = :status, attempt = :attempt, next_attempt_at = :next, last_error = :lastError,
-                               version = version + 1, updated_at = now()
+                               compensation_reason = :reason, version = version + 1, updated_at = now()
                          WHERE saga_id = :sagaId AND version = :version
                         """)
                 .param("status", s.status().name())
                 .param("attempt", s.attempt())
                 .param("next", Timestamp.from(s.nextAttemptAt()))
                 .param("lastError", s.lastError())
+                .param("reason", s.compensationReason())
                 .param("sagaId", s.sagaId())
                 .param("version", s.version())
                 .update();
@@ -97,7 +100,7 @@ class JdbcSagaRepository implements SagaRepository {
                            SET next_attempt_at = :leaseUntil, version = version + 1, updated_at = now()
                          WHERE saga_id IN (
                                SELECT saga_id FROM saga_instance
-                                WHERE status IN ('STARTED', 'RESERVING', 'CONFIRMING')
+                                WHERE status IN ('STARTED', 'RESERVING', 'CONFIRMING', 'COMPENSATING')
                                   AND next_attempt_at <= :now
                                 ORDER BY next_attempt_at
                                 LIMIT :limit
@@ -108,6 +111,15 @@ class JdbcSagaRepository implements SagaRepository {
                 .param("now", Timestamp.from(now))
                 .param("limit", limit)
                 .query(UUID.class)
+                .list();
+    }
+
+    @Override
+    public List<SagaInstance> findByStatus(SagaStatus status, int limit) {
+        return jdbc.sql("SELECT * FROM saga_instance WHERE status = :status ORDER BY updated_at LIMIT :limit")
+                .param("status", status.name())
+                .param("limit", limit)
+                .query(MAPPER)
                 .list();
     }
 }

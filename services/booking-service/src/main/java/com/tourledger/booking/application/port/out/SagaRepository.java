@@ -1,6 +1,7 @@
 package com.tourledger.booking.application.port.out;
 
 import com.tourledger.booking.application.saga.SagaInstance;
+import com.tourledger.booking.application.saga.SagaStatus;
 import com.tourledger.booking.domain.model.Ids.BookingId;
 
 import java.time.Instant;
@@ -26,4 +27,7 @@ public interface SagaRepository {
      * instances never claim the same saga.
      */
     List<UUID> claimDue(Instant now, Instant leaseUntil, int limit);
+
+    /** Oldest first; used by operators to list sagas in NEEDS_ATTENTION. */
+    List<SagaInstance> findByStatus(SagaStatus status, int limit);
 }

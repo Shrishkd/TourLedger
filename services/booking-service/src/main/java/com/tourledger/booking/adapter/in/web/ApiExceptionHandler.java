@@ -1,5 +1,6 @@
 package com.tourledger.booking.adapter.in.web;
 
+import com.tourledger.booking.application.service.ConflictException;
 import com.tourledger.booking.application.service.IdempotencyKeyReuseException;
 import com.tourledger.booking.application.service.NotFoundException;
 import com.tourledger.booking.domain.model.DomainRuleViolation;
@@ -34,6 +35,11 @@ class ApiExceptionHandler extends ResponseEntityExceptionHandler {
     @ExceptionHandler(IdempotencyKeyReuseException.class)
     ProblemDetail keyReuse(IdempotencyKeyReuseException e) {
         return problem(HttpStatus.UNPROCESSABLE_ENTITY, "idempotency-key-reuse", e.getMessage());
+    }
+
+    @ExceptionHandler(ConflictException.class)
+    ProblemDetail stateConflict(ConflictException e) {
+        return problem(HttpStatus.CONFLICT, "state-conflict", e.getMessage());
     }
 
     @ExceptionHandler(OptimisticLockingFailureException.class)

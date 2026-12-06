@@ -2,6 +2,7 @@ package com.tourledger.booking.application.service;
 
 import com.tourledger.booking.application.port.in.BookingQueries;
 import com.tourledger.booking.application.port.in.RequestBookingUseCase;
+import com.tourledger.booking.application.port.out.BookingEventPublisher;
 import com.tourledger.booking.application.port.out.BookingRepository;
 import com.tourledger.booking.application.port.out.SagaRepository;
 import com.tourledger.booking.application.port.out.TourRepository;
@@ -30,18 +31,21 @@ public class BookingService implements RequestBookingUseCase, BookingQueries {
     private final SagaRepository sagas;
     private final WorkingCalendarProvider calendars;
     private final ApplicationEventPublisher events;
+    private final BookingEventPublisher integrationEvents;
     private final TransactionTemplate tx;
     private final SagaSettings settings;
     private final Clock clock;
 
     public BookingService(BookingRepository bookings, TourRepository tours, SagaRepository sagas,
-                          WorkingCalendarProvider calendars, ApplicationEventPublisher events, TransactionTemplate tx,
+                          WorkingCalendarProvider calendars, ApplicationEventPublisher events,
+                          BookingEventPublisher integrationEvents, TransactionTemplate tx,
                           SagaSettings settings, Clock clock) {
         this.bookings = bookings;
         this.tours = tours;
         this.sagas = sagas;
         this.calendars = calendars;
         this.events = events;
+        this.integrationEvents = integrationEvents;
         this.tx = tx;
         this.settings = settings;
         this.clock = clock;
@@ -58,9 +62,9 @@ public class BookingService implements RequestBookingUseCase, BookingQueries {
     }
 
     /**
-     * ONE local transaction: booking (PENDING) + saga (STARTED). Either both exist or neither does.
-     * The saga is kicked off only AFTER commit (see SagaRunner), so it never acts on a booking that could
-     * still roll back. In Phase 3 the BookingRequested outbox row joins this same transaction.
+     * ONE local transaction: booking (PENDING) + saga (STARTED) + outbox row (BookingRequested). Either all three
+     * exist or none does. The saga is kicked off only AFTER commit (see SagaRunner), so it never acts on a booking
+     * that could still roll back.
      */
     private RequestBookingResult doRequest(RequestBookingCommand cmd) {
         Optional<RequestBookingResult> replayed = replay(cmd);
@@ -74,6 +78,7 @@ public class BookingService implements RequestBookingUseCase, BookingQueries {
 
         SagaInstance saga = SagaInstance.start(booking.id(), clock.instant(), settings.lease(), settings.timeout());
         sagas.insert(saga);
+        integrationEvents.bookingRequested(booking, saga);
         events.publishEvent(new SagaStartRequested(saga.sagaId()));
         return new RequestBookingResult(booking.id(), false);
     }

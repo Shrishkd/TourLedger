@@ -2,8 +2,15 @@ package com.tourledger.booking.application.saga;
 
 /**
  * Technical state of the booking saga (separate from the business {@code BookingStatus}).
- * Phase 2 drives STARTED → RESERVING → CONFIRMING → COMPLETED and parks failures in COMPENSATING;
- * Phase 3 adds the compensation executor (COMPENSATING → COMPENSATED / NEEDS_ATTENTION).
+ *
+ * <pre>
+ * STARTED → RESERVING → CONFIRMING → COMPLETED
+ *               │            │
+ *               └────────────┴──► COMPENSATING → COMPENSATED
+ *                                      │   ▲
+ *                                      ▼   │ (operator retry)
+ *                                 NEEDS_ATTENTION
+ * </pre>
  * The CHARGING step is inserted between RESERVING and CONFIRMING in Phase 4.
  */
 public enum SagaStatus {
@@ -15,8 +22,13 @@ public enum SagaStatus {
     COMPENSATED,
     NEEDS_ATTENTION;
 
-    /** Statuses the forward-path runner works on. */
-    public boolean isActive() {
+    /** Forward path: still trying to complete the booking (bounded by the saga deadline). */
+    public boolean isForward() {
         return this == STARTED || this == RESERVING || this == CONFIRMING;
+    }
+
+    /** Statuses a runner works on: forward path plus compensation. */
+    public boolean isActive() {
+        return isForward() || this == COMPENSATING;
     }
 }

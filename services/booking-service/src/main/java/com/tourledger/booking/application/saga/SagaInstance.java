@@ -14,6 +14,9 @@ import java.util.UUID;
  * <p>{@code nextAttemptAt} doubles as a <b>lease</b>: while it lies in the future, no poller picks the saga up.
  * A runner that crashes simply lets its lease expire, and another instance resumes the saga from its persisted
  * state. Every step is safe to repeat because supplier calls use deterministic keys ({@link #holdKey}).
+ *
+ * <p>{@code compensationReason} is kept apart from {@code lastError}: retries overwrite the last error, but the
+ * reason the booking failed must survive until it is written to the booking and the BookingFailed event.
  */
 public final class SagaInstance {
 
@@ -24,10 +27,11 @@ public final class SagaInstance {
     private Instant nextAttemptAt;
     private final Instant deadlineAt;
     private String lastError;
+    private String compensationReason;
     private final long version;
 
     public SagaInstance(UUID sagaId, BookingId bookingId, SagaStatus status, int attempt, Instant nextAttemptAt,
-                        Instant deadlineAt, String lastError, long version) {
+                        Instant deadlineAt, String lastError, String compensationReason, long version) {
         this.sagaId = Objects.requireNonNull(sagaId);
         this.bookingId = Objects.requireNonNull(bookingId);
         this.status = Objects.requireNonNull(status);
@@ -35,13 +39,14 @@ public final class SagaInstance {
         this.nextAttemptAt = Objects.requireNonNull(nextAttemptAt);
         this.deadlineAt = Objects.requireNonNull(deadlineAt);
         this.lastError = lastError;
+        this.compensationReason = compensationReason;
         this.version = version;
     }
 
     /** New saga, leased to the creator for {@code lease} so the poller does not race the immediate kick-off. */
     public static SagaInstance start(BookingId bookingId, Instant now, Duration lease, Duration timeout) {
         return new SagaInstance(UUID.randomUUID(), bookingId, SagaStatus.STARTED, 0, now.plus(lease),
-                now.plus(timeout), null, 0);
+                now.plus(timeout), null, null, 0);
     }
 
     /**
@@ -67,11 +72,47 @@ public final class SagaInstance {
         this.nextAttemptAt = now.plus(backoff);
     }
 
-    /** Forward path is over; compensation must run (executed from Phase 3 on). */
-    public void startCompensation(String reason, Instant now) {
+    /**
+     * Forward path is over: every side effect must be undone. The current runner goes on to compensate right away
+     * and KEEPS the lease: making the saga due "now" would let the poller claim it mid-run, which fences off this
+     * runner (version bump) and stalls the saga until the new lease expires.
+     *
+     * @param reasonCode machine-readable cause, e.g. SUPPLIER_REJECTED (first token of the stored reason)
+     */
+    public void startCompensation(String reasonCode, String detail, Instant now, Duration lease) {
+        if (status == SagaStatus.COMPENSATING) {
+            return;
+        }
         this.status = SagaStatus.COMPENSATING;
         this.attempt = 0;
-        this.lastError = reason;
+        this.compensationReason = detail == null || detail.isBlank() ? reasonCode : reasonCode + " " + detail;
+        this.lastError = compensationReason;
+        this.nextAttemptAt = now.plus(lease);
+    }
+
+    /** Compensation could not make progress {@code maxAttempts} times: stop retrying and alert a human. */
+    public void parkForAttention(String error, Instant now) {
+        this.status = SagaStatus.NEEDS_ATTENTION;
+        this.lastError = error;
+        this.nextAttemptAt = now;
+    }
+
+    /**
+     * Operator fixed the cause (supplier back online, data corrected): try compensating again. Leased to the
+     * after-commit kick-off; if that instance dies, the poller resumes it once the lease expires.
+     */
+    public void resumeCompensation(Instant now, Duration lease) {
+        if (status != SagaStatus.NEEDS_ATTENTION) {
+            throw new IllegalStateException("saga " + sagaId + " is " + status + ", only NEEDS_ATTENTION can be resumed");
+        }
+        this.status = SagaStatus.COMPENSATING;
+        this.attempt = 0;
+        this.nextAttemptAt = now.plus(lease);
+    }
+
+    public void compensated(Instant now) {
+        this.status = SagaStatus.COMPENSATED;
+        this.lastError = null;
         this.nextAttemptAt = now;
     }
 
@@ -83,6 +124,15 @@ public final class SagaInstance {
 
     public boolean deadlinePassed(Instant now) {
         return !now.isBefore(deadlineAt);
+    }
+
+    /** Machine-readable failure code, e.g. SUPPLIER_REJECTED. */
+    public String compensationReasonCode() {
+        if (compensationReason == null) {
+            return "UNKNOWN";
+        }
+        int space = compensationReason.indexOf(' ');
+        return space < 0 ? compensationReason : compensationReason.substring(0, space);
     }
 
     public UUID sagaId() {
@@ -111,6 +161,10 @@ public final class SagaInstance {
 
     public String lastError() {
         return lastError;
+    }
+
+    public String compensationReason() {
+        return compensationReason;
     }
 
     public long version() {

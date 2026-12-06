@@ -126,6 +126,29 @@ class HttpSupplierGateway implements SupplierGateway {
         }
     }
 
+    @Override
+    public ReleaseOutcome release(String holdKey, SupplierType supplierType) {
+        try {
+            return decorated(supplierType, () -> http.post()
+                    .uri("/api/v1/holds/{holdKey}/release", holdKey)
+                    .exchange((req, res) -> {
+                        HttpStatusCode status = res.getStatusCode();
+                        failIfTransient(status, "release " + holdKey);
+                        if (status.is4xxClientError()) {
+                            // A release can't be "refused": a 4xx means our request is broken. Treat it as unknown
+                            // (keep retrying, then NEEDS_ATTENTION) rather than pretend the supplier holds nothing.
+                            throw new IOException("release " + holdKey + " rejected with HTTP " + status.value());
+                        }
+                        SupplierHoldResponse body = res.bodyTo(SupplierHoldResponse.class);
+                        // RELEASED, EXPIRED or REJECTED: in every case the supplier holds nothing for us any more
+                        return new ReleaseOutcome.Released(body == null ? "RELEASED" : body.status());
+                    }));
+        } catch (RuntimeException e) {
+            log.debug("release {} outcome unknown", holdKey, e);
+            return new ReleaseOutcome.Unknown(describe(e));
+        }
+    }
+
     private <T> T decorated(SupplierType type, Supplier<T> call) {
         String name = "supplier-" + type.name();
         Supplier<T> withBulkhead = Bulkhead.decorateSupplier(bulkheads.bulkhead(name), call);
