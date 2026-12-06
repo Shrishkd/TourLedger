@@ -54,7 +54,10 @@ class BookingEventDecoder {
                     e.getBookingId(), e.getCustomerId(), e.getMetadata().getOccurredAt(), describe(e.getReasonCode()));
             case BookingCancelled e -> new BookingNotice(e.getMetadata().getEventId(), NotificationType.BOOKING_CANCELLED,
                     e.getBookingId(), e.getCustomerId(), e.getMetadata().getOccurredAt(),
-                    "Refund: " + format(e.getCustomerRefund()) + ".");
+                    e.getSupplierPenalty().getAmountMinor() == 0
+                            ? "Refund: " + format(e.getCustomerRefund()) + "."
+                            : "Refund: " + format(e.getCustomerRefund()) + " (supplier cancellation fees of "
+                                    + format(e.getSupplierPenalty()) + " apply).");
             case null, default -> null;
         });
     }

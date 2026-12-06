@@ -37,6 +37,17 @@ spring:
   mvc:
     problemdetails:
       enabled: true
+  mail:                                     # used when tourledger.notification.email.transport=smtp
+    host: ${SMTP_HOST:localhost}
+    port: ${SMTP_PORT:1025}                 # Mailpit in compose; UI on http://localhost:8025
+    username: ${SMTP_USERNAME:}
+    password: ${SMTP_PASSWORD:}
+    properties:
+      "[mail.smtp.connectiontimeout]": 2000 # JavaMail waits FOREVER by default: one hung SMTP server would
+      "[mail.smtp.timeout]": 5000           # stall the dispatcher. Fail fast; the notification is retried.
+      "[mail.smtp.writetimeout]": 5000
+      "[mail.smtp.auth]": ${SMTP_AUTH:false}
+      "[mail.smtp.starttls.enable]": ${SMTP_STARTTLS:false}
 
 tourledger:
   kafka:
@@ -53,6 +64,9 @@ tourledger:
       max-delay-ms: 60000
     max-send-attempts: 5
     dispatch-interval: 1s
+    email:
+      transport: ${NOTIFICATION_EMAIL_TRANSPORT:log}   # log | smtp
+      from: ${NOTIFICATION_EMAIL_FROM:TourLedger <no-reply@tourledger.example>}
 
 springdoc:
   swagger-ui:
@@ -67,6 +81,9 @@ management:
     health:
       probes:
         enabled: true
+  health:
+    mail:
+      enabled: false                        # SMTP down = notifications wait and retry; the service stays ready
   info:
     env:
       enabled: true
