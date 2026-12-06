@@ -28,7 +28,7 @@ import java.util.Optional;
  * So the only reachable end states are "all confirmed" or "nothing held". The saga orchestrator drives the
  * transitions; the aggregate refuses any transition that would break the invariant, even if the saga has a bug.
  *
- * <p>Concurrency: the persistence adapter maps {@link #version()} to a JPA {@code @Version} column, so two saga
+ * <p>Concurrency: the persistence adapter checks {@link #version()} in every UPDATE ({@code WHERE version = ?}), so two saga
  * workers updating the same booking concurrently cannot both win (optimistic locking).
  */
 public final class Booking {
@@ -83,6 +83,26 @@ public final class Booking {
         return new Booking(id, tour.id(), customerId, lines, 0);
     }
 
+    /**
+     * Rebuilds an aggregate from storage (no validation re-run: it was valid when stored).
+     * {@code version} is the persisted version; the repository's UPDATE checks it (optimistic locking).
+     */
+    public static Booking rehydrate(BookingId id, TourId tourId, CustomerId customerId, BookingStatus status,
+                                    String failureReason, long version, List<BookingLine> lines) {
+        Booking booking = new Booking(id, tourId, customerId, new ArrayList<>(lines), version);
+        booking.status = status;
+        booking.failureReason = failureReason;
+        return booking;
+    }
+
+    public List<BookingLine> linesIn(LineStatus status) {
+        return lines.stream().filter(l -> l.status() == status).toList();
+    }
+
+    public boolean allLinesConfirmed() {
+        return lines.stream().allMatch(l -> l.status() == LineStatus.CONFIRMED);
+    }
+
     // ---------------------------------------------------------------- saga-driven transitions (forward path)
 
     public void markHoldRequested(LineId lineId) {
@@ -107,7 +127,7 @@ public final class Booking {
     }
 
     public void confirm() {
-        if (!lines.stream().allMatch(l -> l.status() == LineStatus.CONFIRMED)) {
+        if (!allLinesConfirmed()) {
             throw new DomainRuleViolation("booking %s cannot be confirmed: not every supplier line is confirmed".formatted(id));
         }
         transitionTo(BookingStatus.CONFIRMED);

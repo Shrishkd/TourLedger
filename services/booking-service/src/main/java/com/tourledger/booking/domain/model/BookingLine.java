@@ -45,6 +45,17 @@ public final class BookingLine {
         this.status = LineStatus.PENDING;
     }
 
+    /** Rebuilds a line from storage. Only persistence adapters should call this. */
+    public static BookingLine rehydrate(LineId id, LineRequest request, String supplierCountry, LineStatus status,
+                                        String holdReference, String supplierReference, String rejectionReason) {
+        BookingLine line = new BookingLine(id, request, supplierCountry);
+        line.status = status;
+        line.holdReference = holdReference;
+        line.supplierReference = supplierReference;
+        line.rejectionReason = rejectionReason;
+        return line;
+    }
+
     void markHoldRequested() {
         transitionTo(LineStatus.HOLD_REQUESTED);
     }
