@@ -21,6 +21,7 @@
     <modules>
         <module>libs/shared-kernel</module>
         <module>libs/event-schemas</module>
+        <module>libs/messaging</module>
         <module>services/api-gateway</module>
         <module>services/booking-service</module>
         <module>services/supplier-service</module>
@@ -80,6 +81,11 @@
                 <artifactId>event-schemas</artifactId>
                 <version>${project.version}</version>
             </dependency>
+            <dependency>
+                <groupId>com.tourledger</groupId>
+                <artifactId>messaging</artifactId>
+                <version>${project.version}</version>
+            </dependency>
 
             <dependency>
                 <groupId>org.apache.avro</groupId>
@@ -90,6 +96,15 @@
                 <groupId>io.confluent</groupId>
                 <artifactId>kafka-avro-serializer</artifactId>
                 <version>${confluent.version}</version>
+                <exclusions>
+                    <!-- Old javax swagger-annotations (2.1.x) shadows springdoc's jakarta 2.2.x classes of the SAME
+                         package: /v3/api-docs fails with NoSuchMethodError. The registry client only uses them as
+                         annotations on its own models, so excluding them is safe. -->
+                    <exclusion>
+                        <groupId>io.swagger.core.v3</groupId>
+                        <artifactId>swagger-annotations</artifactId>
+                    </exclusion>
+                </exclusions>
             </dependency>
             <dependency>
                 <groupId>org.springdoc</groupId>
@@ -130,7 +145,8 @@
             </plugins>
         </pluginManagement>
         <plugins>
-            <!-- *Test = fast unit tests (surefire, `mvn test`); *IT = Testcontainers integration tests (failsafe, `mvn verify`) -->
+            <!-- *Test = fast unit tests (surefire, `mvn test`); *IT = Testcontainers integration tests (failsafe, `mvn verify`);
+                 *E2E = opt-in, profile e2e (below) -->
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-failsafe-plugin</artifactId>
@@ -160,4 +176,36 @@
             </plugin>
         </plugins>
     </build>
+
+    <profiles>
+        <!-- *E2E = opt-in end-to-end tests that start heavy infrastructure (Kafka Connect + Debezium):
+             mvn -Pe2e -pl services/booking-service -am verify
+             A separate failsafe execution with its own summary file, so its result never hides the *IT result. -->
+        <profile>
+            <id>e2e</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-failsafe-plugin</artifactId>
+                        <executions>
+                            <execution>
+                                <id>e2e</id>
+                                <goals>
+                                    <goal>integration-test</goal>
+                                    <goal>verify</goal>
+                                </goals>
+                                <configuration>
+                                    <includes>
+                                        <include>**/*E2E.java</include>
+                                    </includes>
+                                    <summaryFile>${project.build.directory}/failsafe-reports/failsafe-summary-e2e.xml</summaryFile>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+    </profiles>
 </project>
