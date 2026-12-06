@@ -1,6 +1,7 @@
 package com.tourledger.booking.application.service;
 
 import com.tourledger.booking.application.port.in.BookingQueries;
+import com.tourledger.booking.application.port.in.CancelBookingUseCase;
 import com.tourledger.booking.application.port.in.RequestBookingUseCase;
 import com.tourledger.booking.application.port.out.BookingEventPublisher;
 import com.tourledger.booking.application.port.out.BookingRepository;
@@ -9,22 +10,34 @@ import com.tourledger.booking.application.port.out.TourRepository;
 import com.tourledger.booking.application.saga.SagaInstance;
 import com.tourledger.booking.application.saga.SagaSettings;
 import com.tourledger.booking.application.saga.SagaStartRequested;
+import com.tourledger.booking.application.port.out.BookingRepository.BookingSummary;
 import com.tourledger.booking.domain.model.Booking;
+import com.tourledger.booking.domain.model.BookingStatus;
 import com.tourledger.booking.domain.model.CancellationQuote;
 import com.tourledger.booking.domain.model.Ids.BookingId;
+import com.tourledger.booking.domain.model.Ids.CustomerId;
 import com.tourledger.booking.domain.model.Tour;
 import com.tourledger.booking.domain.model.WorkingCalendarProvider;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.dao.DuplicateKeyException;
+import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Clock;
+import java.time.Instant;
 import java.time.LocalDate;
+import java.time.ZoneOffset;
+import java.util.List;
 import java.util.Optional;
 
 @Service
-public class BookingService implements RequestBookingUseCase, BookingQueries {
+public class BookingService implements RequestBookingUseCase, CancelBookingUseCase, BookingQueries {
+
+    private static final Logger log = LoggerFactory.getLogger(BookingService.class);
+    private static final int MAX_LIST = 100;
 
     private final BookingRepository bookings;
     private final TourRepository tours;
@@ -107,5 +120,49 @@ public class BookingService implements RequestBookingUseCase, BookingQueries {
         Booking booking = tx.execute(status -> bookings.find(id))
                 .orElseThrow(() -> new NotFoundException("booking " + id));
         return booking.quoteCancellation(date, calendars);
+    }
+
+    // ------------------------------------------------------------------ customer cancellation
+
+    @Override
+    public CancellationResult cancel(BookingId id, String reason) {
+        try {
+            return tx.execute(status -> doCancel(id, reason));
+        } catch (OptimisticLockingFailureException concurrentCancel) {
+            // Two cancellations raced (double click, client retry): the loser sees CANCELLING and replays.
+            return tx.execute(status -> doCancel(id, reason));
+        }
+    }
+
+    /**
+     * ONE transaction: quote fixed for today (UTC) + booking CANCELLING + saga reopened. The saga runs after commit;
+     * the poller resumes it if this instance dies first.
+     */
+    private CancellationResult doCancel(BookingId id, String reason) {
+        Booking booking = bookings.find(id).orElseThrow(() -> new NotFoundException("booking " + id.value()));
+        if (booking.status() == BookingStatus.CANCELLING || booking.status() == BookingStatus.CANCELLED) {
+            return new CancellationResult(booking, true);
+        }
+        if (booking.status() != BookingStatus.CONFIRMED) {
+            throw new ConflictException("booking %s is %s; only CONFIRMED bookings can be cancelled"
+                    .formatted(id.value(), booking.status()));
+        }
+        SagaInstance saga = sagas.findByBooking(id)
+                .orElseThrow(() -> new IllegalStateException("no saga for booking " + id.value()));
+        Instant now = clock.instant();
+        CancellationQuote quote = booking.quoteCancellation(LocalDate.ofInstant(now, ZoneOffset.UTC), calendars);
+        booking.requestCancellation(reason, quote);
+        bookings.update(booking);
+        saga.startCancellation(reason, now, settings.lease());
+        sagas.update(saga);
+        events.publishEvent(new SagaStartRequested(saga.sagaId()));
+        log.info("booking {} cancellation requested: penalty {}, refund {}", id.value(), quote.supplierPenalty(),
+                quote.customerRefund());
+        return new CancellationResult(bookings.find(id).orElseThrow(), false);
+    }
+
+    @Override
+    public List<BookingSummary> listForCustomer(CustomerId customerId, int limit) {
+        return tx.execute(status -> bookings.findByCustomer(customerId, Math.clamp(limit, 1, MAX_LIST)));
     }
 }

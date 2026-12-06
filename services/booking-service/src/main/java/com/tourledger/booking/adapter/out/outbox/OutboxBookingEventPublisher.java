@@ -4,9 +4,12 @@ import com.tourledger.booking.application.port.out.BookingEventPublisher;
 import com.tourledger.booking.application.saga.SagaInstance;
 import com.tourledger.booking.domain.model.Booking;
 import com.tourledger.booking.domain.model.BookingLine;
+import com.tourledger.booking.domain.model.Cancellation;
 import com.tourledger.booking.domain.model.PaymentState;
 import com.tourledger.booking.domain.model.WorkingCalendarProvider;
+import com.tourledger.events.booking.BookingCancelled;
 import com.tourledger.events.booking.BookingConfirmed;
+import com.tourledger.events.booking.CancelledLine;
 import com.tourledger.events.booking.BookingFailed;
 import com.tourledger.events.booking.BookingRequested;
 import com.tourledger.events.common.EventMetadata;
@@ -89,6 +92,28 @@ class OutboxBookingEventPublisher implements BookingEventPublisher {
                 .setReasonCode(saga.compensationReasonCode())
                 .setReason(b.failureReason().orElse(saga.compensationReasonCode()))
                 .setRefundedAmount(b.payment() == PaymentState.REFUNDED ? money(b.totalSellPrice()) : null)
+                .build());
+    }
+
+    @Override
+    public void bookingCancelled(Booking b, SagaInstance saga) {
+        Cancellation c = b.cancellation().orElseThrow(() ->
+                new IllegalStateException("booking " + b.id() + " has no cancellation"));
+        UUID eventId = UUID.randomUUID();
+        append(eventId, b, BookingCancelled.newBuilder()
+                .setMetadata(metadata(eventId, "BookingCancelled", saga, clock))
+                .setBookingId(b.id().value())
+                .setCustomerId(b.customerId().value())
+                .setReason(c.reason())
+                .setSupplierPenalty(money(c.quote().supplierPenalty()))
+                .setCustomerRefund(money(c.customerRefund()))
+                .setCancellationDate(c.quote().cancellationDate())
+                .setLines(b.lines().stream().map(l -> CancelledLine.newBuilder()
+                        .setLineId(l.id().value())
+                        .setSupplierId(l.supplierId())
+                        .setCost(money(l.cost()))
+                        .setPenalty(money(c.penaltyFor(l.id())))
+                        .build()).toList())
                 .build());
     }
 

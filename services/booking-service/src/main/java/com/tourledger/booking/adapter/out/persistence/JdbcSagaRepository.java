@@ -100,7 +100,7 @@ class JdbcSagaRepository implements SagaRepository {
                            SET next_attempt_at = :leaseUntil, version = version + 1, updated_at = now()
                          WHERE saga_id IN (
                                SELECT saga_id FROM saga_instance
-                                WHERE status IN ('STARTED', 'RESERVING', 'CHARGING', 'CONFIRMING', 'COMPENSATING')
+                                WHERE status IN ('STARTED', 'RESERVING', 'CHARGING', 'CONFIRMING', 'COMPENSATING', 'CANCELLING')
                                   AND next_attempt_at <= :now
                                 ORDER BY next_attempt_at
                                 LIMIT :limit

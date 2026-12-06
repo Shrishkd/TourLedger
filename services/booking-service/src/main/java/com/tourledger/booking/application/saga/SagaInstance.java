@@ -20,6 +20,9 @@ import java.util.UUID;
  */
 public final class SagaInstance {
 
+    /** Reason code of a customer cancellation (first token of {@code compensationReason}). */
+    public static final String CANCELLATION_REASON = "CUSTOMER_CANCELLATION";
+
     private final UUID sagaId;
     private final BookingId bookingId;
     private SagaStatus status;
@@ -65,6 +68,11 @@ public final class SagaInstance {
     /** Idempotency key of the compensating refund. */
     public String refundKey() {
         return sagaId + ":refund";
+    }
+
+    /** Idempotency key of the (partial) refund of a customer cancellation: a different money movement. */
+    public String cancellationRefundKey() {
+        return sagaId + ":cancel-refund";
     }
 
     /**
@@ -127,16 +135,43 @@ public final class SagaInstance {
     }
 
     /**
-     * Operator fixed the cause (supplier back online, data corrected): try compensating again. Leased to the
-     * after-commit kick-off; if that instance dies, the poller resumes it once the lease expires.
+     * Operator fixed the cause (supplier back online, data corrected): try again. A parked cancellation goes back to
+     * CANCELLING, anything else to COMPENSATING. Leased to the after-commit kick-off; if that instance dies, the
+     * poller resumes it once the lease expires.
      */
     public void resumeCompensation(Instant now, Duration lease) {
         if (status != SagaStatus.NEEDS_ATTENTION) {
             throw new IllegalStateException("saga " + sagaId + " is " + status + ", only NEEDS_ATTENTION can be resumed");
         }
-        this.status = SagaStatus.COMPENSATING;
+        this.status = isCancellation() ? SagaStatus.CANCELLING : SagaStatus.COMPENSATING;
         this.attempt = 0;
         this.nextAttemptAt = now.plus(lease);
+    }
+
+    /**
+     * Phase 5: the customer cancelled the confirmed booking. The SAME saga instance (one per booking) is reopened, so
+     * its keys stay stable: releasing a line reuses the line's hold key, which the supplier knows.
+     */
+    public void startCancellation(String reason, Instant now, Duration lease) {
+        if (status != SagaStatus.COMPLETED) {
+            throw new IllegalStateException("saga " + sagaId + " is " + status + ", only COMPLETED can be cancelled");
+        }
+        this.status = SagaStatus.CANCELLING;
+        this.attempt = 0;
+        this.compensationReason = CANCELLATION_REASON + " " + reason;
+        this.lastError = null;
+        this.nextAttemptAt = now.plus(lease);
+    }
+
+    public void cancelled(Instant now) {
+        this.status = SagaStatus.CANCELLED;
+        this.lastError = null;
+        this.nextAttemptAt = now;
+    }
+
+    /** True if this saga is undoing a customer cancellation (not a failed booking). */
+    public boolean isCancellation() {
+        return CANCELLATION_REASON.equals(compensationReasonCode());
     }
 
     public void compensated(Instant now) {

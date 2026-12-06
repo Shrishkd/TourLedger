@@ -65,8 +65,14 @@ import java.util.function.Function;
  * PaymentFailed) is handled by {@code PaymentReplyService}, which moves the saga on and kicks it. CHARGING has no
  * deadline: the saga never walks away from a charge whose outcome it does not know.
  *
+ * <h2>Customer cancellation (Phase 5)</h2>
+ * A CONFIRMED booking's COMPLETED saga is reopened as CANCELLING with the quote fixed at request time. The run
+ * refunds {@code customerRefund} (key {@code <sagaId>:cancel-refund}, skipped when the penalties eat everything),
+ * releases every confirmed line with the line's original hold key, waits for PaymentRefunded, then marks the
+ * booking CANCELLED and publishes BookingCancelled. No deadline: like compensation, it must finish.
+ *
  * <h2>Events</h2>
- * BookingConfirmed / BookingFailed are written to the outbox in the same transaction as the status change.
+ * BookingConfirmed / BookingFailed / BookingCancelled are written to the outbox in the same transaction as the status change.
  */
 @Component
 public class BookingSagaOrchestrator {
@@ -117,6 +123,7 @@ public class BookingSagaOrchestrator {
                 case CHARGING -> awaitPayment(saga);
                 case CONFIRMING -> confirm(saga);
                 case COMPENSATING -> compensate(saga);
+                case CANCELLING -> cancel(saga);
                 default -> false;
             };
             if (!progressed) {
@@ -282,7 +289,7 @@ public class BookingSagaOrchestrator {
             if (b.status() == BookingStatus.PENDING && b.payment() == PaymentState.CAPTURED) {
                 b.requestRefund();
                 bookings.update(b);
-                paymentCommands.refundPayment(b, saga, saga.compensationReasonCode());
+                paymentCommands.refundPayment(b, saga, saga.refundKey(), b.totalSellPrice(), saga.compensationReasonCode());
                 log.info("saga {}: refund of {} requested", saga.sagaId(), b.totalSellPrice());
                 return loadBooking(saga.bookingId());
             }
@@ -341,6 +348,85 @@ public class BookingSagaOrchestrator {
                 saga.parkForAttention(error, now);
                 sagas.update(saga);
                 log.error("saga {} NEEDS_ATTENTION after {} compensation attempts: {}", saga.sagaId(),
+                        settings.compensationMaxAttempts(), error);
+                return false;
+            }
+            retryLater(saga, now, error);
+            return false;
+        });
+    }
+
+    // ------------------------------------------------------------------ customer cancellation: refund + release
+
+    /**
+     * Same shape as {@link #compensate}: request the refund (intent + command in one transaction), release the lines
+     * outside any transaction, record the outcomes. The booking is CANCELLED only when no line holds inventory and
+     * the money is settled (the aggregate and a DB constraint both check it).
+     */
+    private boolean cancel(SagaInstance saga) {
+        Booking booking = inTx(() -> {
+            Booking b = loadBooking(saga.bookingId());
+            if (b.cancellationRefundDue()) {
+                b.requestRefund();
+                bookings.update(b);
+                paymentCommands.refundPayment(b, saga, saga.cancellationRefundKey(),
+                        b.cancellation().orElseThrow().customerRefund(), SagaInstance.CANCELLATION_REASON);
+                log.info("saga {}: cancellation refund of {} requested", saga.sagaId(),
+                        b.cancellation().orElseThrow().customerRefund());
+                return loadBooking(saga.bookingId());
+            }
+            return b;
+        });
+        if (booking.status() != BookingStatus.CANCELLING) {
+            return inTx(() -> {
+                saga.parkForAttention("booking is " + booking.status() + " while cancelling", clock.instant());
+                sagas.update(saga);
+                return false;
+            });
+        }
+
+        Map<LineId, ReleaseOutcome> outcomes = callInParallel(booking.linesRequiringCompensation(),
+                line -> suppliers.release(saga.holdKey(line.id()), line.supplierType()),
+                ReleaseOutcome.Unknown::new);
+
+        return inTx(() -> {
+            Instant now = clock.instant();
+            Booking b = loadBooking(saga.bookingId());
+            List<String> unknown = new ArrayList<>();
+            outcomes.forEach((lineId, outcome) -> {
+                boolean stillHolding = b.findLine(lineId).map(l -> l.status().mayHoldSupplierInventory()).orElse(false);
+                if (!stillHolding) {
+                    return;
+                }
+                switch (outcome) {
+                    case ReleaseOutcome.Released r -> b.markLineReleased(lineId);
+                    case ReleaseOutcome.Unknown u -> unknown.add(u.cause());
+                }
+            });
+
+            if (b.linesRequiringCompensation().isEmpty() && b.payment() == PaymentState.REFUND_REQUESTED) {
+                bookings.update(b);
+                saga.scheduleRetry(now, settings.paymentReplyTimeout(), "waiting for the cancellation refund");
+                sagas.update(saga);
+                return false;   // PaymentRefunded wakes the saga up
+            }
+            if (b.linesRequiringCompensation().isEmpty()) {
+                b.completeCancellation();
+                bookings.update(b);
+                saga.cancelled(now);
+                sagas.update(saga);
+                events.bookingCancelled(b, saga);
+                log.info("saga {}: booking {} CANCELLED, refunded {}", saga.sagaId(), b.id(),
+                        b.cancellation().orElseThrow().customerRefund());
+                return false;
+            }
+
+            bookings.update(b);
+            String error = "cancellation incomplete, " + unknown.size() + " release outcome(s) unknown: " + unknown;
+            if (saga.attempt() + 1 >= settings.compensationMaxAttempts()) {
+                saga.parkForAttention(error, now);
+                sagas.update(saga);
+                log.error("saga {} NEEDS_ATTENTION after {} cancellation attempts: {}", saga.sagaId(),
                         settings.compensationMaxAttempts(), error);
                 return false;
             }

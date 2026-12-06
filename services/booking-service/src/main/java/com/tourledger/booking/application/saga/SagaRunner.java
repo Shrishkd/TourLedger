@@ -13,7 +13,6 @@ import org.springframework.transaction.event.TransactionalEventListener;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.List;
-import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -38,8 +37,12 @@ public class SagaRunner {
     private final ExecutorService executor;
     private final SagaSettings settings;
     private final Clock clock;
-    /** Local de-duplication: don't start a second run of a saga this instance is already running. */
-    private final Set<UUID> running = ConcurrentHashMap.newKeySet();
+    /**
+     * Local de-duplication: sagas this instance is running, mapped to "run again when done". A kick that arrives
+     * while the saga runs (e.g. a payment reply) is NOT dropped: the reply leased the saga to this instance, and if
+     * the current run is fenced off by that very reply, nobody else would touch the saga until the lease expires.
+     */
+    private final ConcurrentHashMap<UUID, Boolean> running = new ConcurrentHashMap<>();
 
     private final boolean recoveryEnabled;
 
@@ -71,23 +74,48 @@ public class SagaRunner {
     }
 
     private void submit(UUID sagaId) {
-        if (!running.add(sagaId)) {
+        boolean[] start = {false};
+        running.compute(sagaId, (id, rerun) -> {
+            if (rerun == null) {
+                start[0] = true;
+                return Boolean.FALSE;
+            }
+            return Boolean.TRUE;   // already running here: run once more when the current run ends
+        });
+        if (!start[0]) {
             return;
         }
         try {
             executor.execute(() -> {
-                try {
-                    orchestrator.run(sagaId);
-                } catch (OptimisticLockingFailureException e) {
-                    log.info("saga {} was advanced by another runner, stepping back", sagaId);
-                } catch (RuntimeException e) {
-                    log.warn("saga {} run failed, it will be resumed when its lease expires", sagaId, e);
-                } finally {
-                    running.remove(sagaId);
-                }
+                do {
+                    runOnce(sagaId);
+                } while (rerunRequested(sagaId));
             });
         } catch (RejectedExecutionException shuttingDown) {
             running.remove(sagaId); // the lease expires and another instance resumes it
         }
+    }
+
+    private void runOnce(UUID sagaId) {
+        try {
+            orchestrator.run(sagaId);
+        } catch (OptimisticLockingFailureException e) {
+            log.info("saga {} was advanced by another runner, stepping back", sagaId);
+        } catch (RuntimeException e) {
+            log.warn("saga {} run failed, it will be resumed when its lease expires", sagaId, e);
+        }
+    }
+
+    /** Atomically: either consume a pending rerun request, or mark the saga as no longer running here. */
+    private boolean rerunRequested(UUID sagaId) {
+        boolean[] again = {false};
+        running.compute(sagaId, (id, rerun) -> {
+            if (Boolean.TRUE.equals(rerun)) {
+                again[0] = true;
+                return Boolean.FALSE;
+            }
+            return null;
+        });
+        return again[0];
     }
 }

@@ -52,16 +52,17 @@ class OutboxPaymentCommandPublisher implements PaymentCommandPublisher {
     }
 
     @Override
-    public void refundPayment(Booking b, SagaInstance saga, String reason) {
+    public void refundPayment(Booking b, SagaInstance saga, String idempotencyKey,
+                              com.tourledger.kernel.money.Money amount, String reason) {
         UUID paymentId = b.paymentId().orElseThrow(() ->
                 new IllegalStateException("booking " + b.id() + " has no captured payment to refund"));
         UUID eventId = UUID.randomUUID();
         append(eventId, b, RefundPayment.newBuilder()
                 .setMetadata(metadata(eventId, "RefundPayment", saga, clock))
-                .setIdempotencyKey(saga.refundKey())
+                .setIdempotencyKey(idempotencyKey)
                 .setBookingId(b.id().value())
                 .setPaymentId(paymentId)
-                .setAmount(money(b.totalSellPrice()))
+                .setAmount(money(amount))
                 .setReason(reason)
                 .build());
     }

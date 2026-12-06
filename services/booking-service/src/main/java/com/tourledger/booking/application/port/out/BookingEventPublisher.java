@@ -18,4 +18,7 @@ public interface BookingEventPublisher {
 
     /** The saga failed and EVERY side effect has been compensated. Never published before that. */
     void bookingFailed(Booking booking, SagaInstance saga);
+
+    /** A customer cancellation is complete: every line released and the refund (if any) done. */
+    void bookingCancelled(Booking booking, SagaInstance saga);
 }
