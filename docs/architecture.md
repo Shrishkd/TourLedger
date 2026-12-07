@@ -342,6 +342,10 @@ checker. The other rows are covered by the integration tests of Phases 3–6
 - **Virtual threads** (Java 21) make the many blocking supplier calls cheap without reactive code in the business logic.
   The gateway is reactive (Netty) because a pure I/O proxy is the textbook case for it.
 - **Bulkheads** per supplier type, so a slow coach operator cannot exhaust the threads used for hotels.
+- **On Kubernetes** (Phase 8, [ADR-0021](adr/0021-kubernetes-deployment-and-ci-cd.md)), booking, payment and the
+  gateway scale on CPU (HPA, slow scale-in, because each scale event rebalances partitions). Disruption budgets and
+  `maxUnavailable: 0` keep capacity during node drains and rollouts. A busy service's database moves to its own
+  CloudNativePG cluster by changing one URL.
 
 ---
 
@@ -428,6 +432,10 @@ TourLedger/
 ├── tools/
 │   └── invariant-checker/       # Phase 7: audits all databases after a run (15 safety/liveness invariants)
 ├── load-tests/                  # Phase 7: k6 scenarios, chaos experiments, laptop sizing (lean.env)
+├── deploy/
+│   ├── helm/                    # Phase 8: generic service chart + umbrella (six services, PrometheusRule)
+│   └── k8s/platform/            # Phase 8: CloudNativePG, Strimzi Kafka/topics/Debezium, Schema Registry, Redis, Keycloak
+├── .github/                     # Phase 8: CI (test, validate manifests, images), load-and-chaos workflow, Dependabot
 ├── infra/
 │   ├── docker/                  # image recipes (layered Spring Boot services, plain tools)
 │   ├── kafka/create-topics.sh
@@ -454,4 +462,4 @@ TourLedger/
 | 5 | Gateway (Keycloak JWT, identity headers, Redis rate limiting, correlation id), customer cancellations, SMTP e-mail | ✅ |
 | 6 | OpenTelemetry traces across the outbox, business metrics, Prometheus alerts, Grafana + Tempo | ✅ |
 | 7 | k6 load tests, chaos tests, invariant checker, results report (full-size numbers pending a bigger machine) | ✅ |
-| 8 | Kubernetes + Helm, GitHub Actions CI/CD, final README | ⏳ |
+| 8 | Kubernetes + Helm, operators (CloudNativePG, Strimzi), NetworkPolicies, GitHub Actions CI/CD ([ADR-0021](adr/0021-kubernetes-deployment-and-ci-cd.md)) | ✅ |

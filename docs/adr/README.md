@@ -9,7 +9,7 @@ ADRs are immutable once accepted; a changed decision gets a new ADR that superse
 | [0001](0001-orchestrated-saga.md) | Orchestrated saga for multi-supplier bookings | Accepted (refined by 0011, 0012) |
 | [0002](0002-transactional-outbox-with-debezium.md) | Transactional outbox, published by Debezium CDC | Accepted |
 | [0003](0003-avro-schema-registry.md) | Avro + Schema Registry, FULL_TRANSITIVE, in-app serialisation | Accepted |
-| [0004](0004-database-per-service.md) | Database per service (one Postgres server locally) | Accepted |
+| [0004](0004-database-per-service.md) | Database per service (one Postgres server locally) | Accepted (Kubernetes topology in 0021) |
 | [0005](0005-hexagonal-architecture.md) | Hexagonal architecture, enforced by ArchUnit; minimal shared kernel | Accepted |
 | [0006](0006-kafka-topology.md) | Kafka topology: KRaft x3, RF 3 / min ISR 2, key = bookingId | Accepted |
 | [0007](0007-saga-step-transports.md) | Sync HTTP to suppliers, async Kafka to payments, 202-Accepted API | Accepted (payment step detailed in 0014) |
@@ -26,3 +26,4 @@ ADRs are immutable once accepted; a changed decision gets a new ADR that superse
 | [0018](0018-customer-cancellation.md) | Cancellation: quote fixed at request, booking's saga reopened, partial refund, ledger reversal with signed supplier obligations | Accepted |
 | [0019](0019-observability.md) | Observability: one trace per booking across the outbox (traceparent → Debezium header), bounded business metrics, tail sampling, symptom-based alerts | Accepted |
 | [0020](0020-load-and-chaos-verification.md) | Load and chaos verification: open-model k6, one scripted fault per failure-matrix row, an invariant checker over all databases as the oracle | Accepted |
+| [0021](0021-kubernetes-deployment-and-ci-cd.md) | Kubernetes: one generic Helm chart for six services, NetworkPolicies as the service map, operators (CloudNativePG, Strimzi) for the platform; CI ships the tested jars as images with SBOM and provenance | Accepted |

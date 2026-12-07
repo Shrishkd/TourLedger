@@ -1,11 +1,13 @@
 # TourLedger: Zero-Loss Booking & Payments Core
 
+[![CI](https://github.com/Shrishkd/TourLedger/actions/workflows/ci.yml/badge.svg)](https://github.com/Shrishkd/TourLedger/actions/workflows/ci.yml)
+
 A group-tour booking and payments backend where **a booking reserves many suppliers at once and must fully succeed or
 be fully compensated**, and every cent is recorded in a **double-entry ledger**. It is built to show (and prove under
 load and chaos) distributed-systems fundamentals: sagas, the transactional outbox, CDC, idempotency, schema evolution,
 resilience and observability.
 
-> **Status: Phase 7 of 8.** The booking saga holds suppliers, **charges the customer** through payment-service
+> **Status: all 8 phases built.** The booking saga holds suppliers, **charges the customer** through payment-service
 > (async Kafka commands, a simulated PSP with fault injection, unknown outcomes resolved by status lookup, never by
 > charging twice), confirms, or compensates and **refunds**. Customers can **cancel** a confirmed booking: the quote
 > is fixed on supplier working-day deadlines, the customer gets a partial refund, every supplier line is released and
@@ -17,6 +19,9 @@ resilience and observability.
 > OK?". Every service runs as a container; k6 load tests and seven scripted chaos experiments end with an
 > **invariant checker** that audits all five databases (no lost or duplicated booking, charge, hold, ledger entry or
 > e-mail). Results, including what is still to be measured: [performance and chaos report](docs/performance-and-chaos.md).
+> It ships as **one Helm chart per service** (NetworkPolicies, autoscaling, disruption budgets, ServiceMonitors) on an
+> **operator-managed platform** (CloudNativePG, Strimzi KRaft + Debezium), and **GitHub Actions** tests every change
+> against real Postgres and Kafka, validates every manifest and publishes scanned images with SBOM and provenance.
 > See the [roadmap](#roadmap).
 
 ## Guarantees
@@ -50,7 +55,8 @@ delivery semantics per hop.
 | [Architecture](docs/architecture.md) | Context, services, saga flows, failure matrix, scaling, observability |
 | [Domain model](docs/domain-model.md) | Aggregates, state machines, invariants, working-day cancellation rules, chart of accounts |
 | [Event catalogue](docs/event-catalogue.md) | Topics, messages, envelope, outbox table, schema evolution rules |
-| [ADRs](docs/adr/README.md) | 20 decisions with alternatives and trade-offs |
+| [ADRs](docs/adr/README.md) | 21 decisions with alternatives and trade-offs |
+| [Deploying to Kubernetes](deploy/README.md) | Operators, secrets, install order, upgrades, known gaps |
 | [Performance and chaos report](docs/performance-and-chaos.md) | Targets, method, invariants, measured results, findings, how to reproduce |
 
 ## Tech stack
@@ -272,6 +278,21 @@ docker compose --env-file load-tests/lean.env --profile apps up -d   booking-ser
 docker compose --profile tools run --rm invariant-checker           # audit every booking in the databases
 ```
 
+### Deploy to Kubernetes (Phase 8)
+
+Full guide: [deploy/README.md](deploy/README.md). CI publishes `ghcr.io/<owner>/tourledger-<service>:<sha>` on main.
+
+```bash
+./deploy/k8s/platform/create-secrets.sh                 # random passwords as Secrets; nothing secret in Git
+kubectl apply -k deploy/k8s/platform                    # CloudNativePG, Strimzi Kafka + Debezium, Schema Registry, Redis, Keycloak
+helm dependency build deploy/helm/tourledger
+helm upgrade --install tourledger deploy/helm/tourledger -n tourledger \
+  --set global.imageRegistry=ghcr.io/<owner> --set global.imageTag=<sha>
+```
+
+The full-size load and chaos numbers come from the manual **Load and chaos** workflow
+(`.github/workflows/load-test.yml`) on a runner with enough memory.
+
 ## Repository layout
 
 ```
@@ -283,6 +304,9 @@ services/*              six Spring Boot services, hexagonal packages (domain / a
 tools/invariant-checker audits all databases after a run: 15 safety/liveness invariants (plain JDBC, unit-tested)
 load-tests/             k6 scenarios, chaos experiments, laptop sizing (lean.env)
 infra/                  image recipes, topic script, Postgres init, Debezium connectors, Keycloak realm, observability configs
+deploy/helm             generic service chart + umbrella chart (six services, alert rules)
+deploy/k8s/platform     operator resources: CloudNativePG, Strimzi Kafka/topics/Debezium, Schema Registry, Redis, Keycloak
+.github/                CI (build, test, manifest validation, images), manual load-and-chaos workflow, Dependabot
 docs/                   architecture, domain model, event catalogue, ADRs
 ```
 
@@ -502,6 +526,49 @@ docs/                   architecture, domain model, event catalogue, ADRs
   - Kafka needs a 256 MB heap for about 250 partition replicas.
   - Load is generated inside the Docker network, because Docker Desktop's port proxy stalls under load.
 
+## What Phase 8 delivers
+
+- **One Helm chart, six services** (`deploy/helm`, [ADR-0021](docs/adr/0021-kubernetes-deployment-and-ci-cd.md)):
+  - The umbrella chart instantiates the generic `tourledger-service` chart once per service. Only the data
+    differs: port, environment, allowed callers, autoscaling.
+  - Probes on Spring's liveness/readiness groups. Zero-downtime rollouts: `maxUnavailable: 0`, a `preStop` drain,
+    then graceful shutdown.
+  - PodDisruptionBudgets, zone/host spreading, HPA on CPU (slow scale-in, because every scale event rebalances
+    Kafka partitions). Memory limits but no CPU limits.
+  - Restricted pods: numeric non-root UID, read-only root filesystem, all capabilities dropped, no API token.
+- **NetworkPolicies as the service map**:
+  - Only the gateway reaches booking and ledger. Only booking reaches supplier. Only the gateway and ledger reach
+    payment. Nothing reaches notification.
+  - The gateway is reachable only from the ingress controller.
+  - This enforces the trust that the identity headers of ADR-0016 rely on.
+- **Same metrics, same alerts**: ServiceMonitors produce `job="tourledger"` like compose. The PrometheusRule is the
+  compose rule file, and CI fails if the two copies differ.
+- **Operator-managed platform** (`deploy/k8s/platform`):
+  - CloudNativePG: 3 instances. One database and one role per service, and `pg_hba` rules so that a role opens only
+    its own database. Logical WAL for Debezium.
+  - Strimzi: KRaft with 3 dedicated controllers and 3 brokers. RF 3 / min ISR 2. Topics as `KafkaTopic` resources.
+  - Debezium: Kafka Connect with the plugin built by Strimzi and the three outbox connectors as resources. The
+    password comes from a Secret at runtime.
+  - Schema Registry, Redis and Keycloak (operator).
+  - Random-password Secrets from a script: nothing secret in Git.
+- **CI/CD** (`.github/workflows/ci.yml`):
+  - **Every change:** `mvnw verify` with Testcontainers ITs. Then strict manifest validation: helm lint/template,
+    kubeconform against the Kubernetes and CRD schemas, actionlint, script parsing.
+  - **On main:**
+    - seven images built from the tested jars;
+    - pushed to GHCR, tagged with the commit SHA;
+    - an SBOM and provenance for each image;
+    - a Trivy scan reported to code scanning.
+  - Dependabot proposes the updates.
+- **Load and chaos on demand** (`.github/workflows/load-test.yml`):
+  - Runs the Phase 7 suite at full-size heaps on a big runner.
+  - Uploads the results and puts the pass/fail lines in the run summary. These are the pending numbers of the
+    report.
+- **Honest limits**:
+  - Validated statically, not yet installed on a live cluster.
+  - Debezium slot failover is configured but not drilled.
+  - Kafka TLS and ACLs, egress policies and backups are listed as next steps in [deploy/README.md](deploy/README.md).
+
 ## Roadmap
 
 | Phase | Scope | Status |
@@ -513,4 +580,4 @@ docs/                   architecture, domain model, event catalogue, ADRs
 | 5 | Gateway (Keycloak JWT, identity headers, Redis rate limiting), customer cancellations, real e-mail | ✅ |
 | 6 | One trace per booking across the outbox, business metrics + exemplars, alerts, Grafana + Tempo | ✅ |
 | 7 | Services in containers, k6 load tests, 7 chaos experiments, invariant checker, results report | ✅ (full-size numbers pending) |
-| 8 | Kubernetes + Helm, GitHub Actions CI/CD, final polish | ⏳ |
+| 8 | Kubernetes + Helm, operators, NetworkPolicies, GitHub Actions CI/CD, image supply chain, load workflow | ✅ |

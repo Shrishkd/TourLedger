@@ -174,7 +174,11 @@ race) are covered by the integration tests of Phases 3–6, which inject them mo
 
 ## Reproduce
 
-Needs Docker with **≥ 6 GB that the host can keep resident** (a 16 GB machine, or the CI runner of Phase 8).
+Needs Docker with **≥ 6 GB that the host can keep resident** (a 16 GB machine). Or run the manual GitHub Actions
+workflow **Load and chaos** (`.github/workflows/load-test.yml`, [ADR-0021](adr/0021-kubernetes-deployment-and-ci-cd.md)):
+- it runs this exact suite at full-size heaps;
+- it uploads `load-tests/results/` as an artifact;
+- it puts the pass/fail lines in the run summary.
 
 ```bash
 ./mvnw -DskipTests package                                          # jars → images
