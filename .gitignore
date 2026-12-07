@@ -22,4 +22,4 @@ Thumbs.db
 !.env.example
 
 # Load test output
-load-tests/results/*.json
+load-tests/results/
