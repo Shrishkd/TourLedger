@@ -16,6 +16,7 @@ for file in "$DIR"/*.json; do
   echo ">> ${name}"
   curl -fsS -X PUT -H "Content-Type: application/json" \
     --data @"$file" "${CONNECT_URL}/connectors/${name}/config" > /dev/null
-  curl -fsS "${CONNECT_URL}/connectors/${name}/status"
+  # A connector created a moment ago may answer 404 until its task starts.
+  curl -fsS --retry 10 --retry-all-errors --retry-delay 1 "${CONNECT_URL}/connectors/${name}/status"
   echo
 done

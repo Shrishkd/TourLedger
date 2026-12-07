@@ -28,5 +28,7 @@
   "transforms.outbox.table.fields.additional.placement": "event_type:header:eventType,aggregate_type:header:aggregateType,traceparent:header:traceparent,tracestate:header:tracestate",
 
   "key.converter": "org.apache.kafka.connect.storage.StringConverter",
-  "value.converter": "io.debezium.converters.BinaryDataConverter"
+  "value.converter": "io.debezium.converters.BinaryDataConverter",
+  "value.converter.delegate.converter.type": "org.apache.kafka.connect.json.JsonConverter",
+  "value.converter.delegate.converter.type.schemas.enable": "false"
 }

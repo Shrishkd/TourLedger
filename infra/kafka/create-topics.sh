@@ -39,5 +39,13 @@ create tourledger.payment.commands 12 "$SEVEN_DAYS"
 create tourledger.payment.events   12 "$SEVEN_DAYS"
 create tourledger.ledger.events     6 "$THIRTY_DAYS"
 
+# Debezium heartbeats (one per outbox connector, "__debezium-heartbeat.<topic.prefix>"). They keep each replication
+# slot's position moving while its outbox is quiet but other databases on the server write WAL; otherwise Postgres
+# would retain that WAL for the idle slot. Created here like every other topic (auto-creation is off).
+ONE_DAY=$((24 * 60 * 60 * 1000))
+for prefix in cdc.booking cdc.payment cdc.ledger; do
+  create "__debezium-heartbeat.${prefix}" 1 "$ONE_DAY"
+done
+
 echo "Topics now present:"
 "$KT" --bootstrap-server "$BOOTSTRAP" --list | grep '^tourledger\.' || true
