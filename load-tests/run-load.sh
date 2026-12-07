@@ -11,7 +11,11 @@ SCENARIO="${1:?usage: run-load.sh accept|saga [rate] [duration]}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RESULTS="$ROOT/load-tests/results"
 RUN_ID="${RUN_ID:-${SCENARIO}$(date +%m%d%H%M%S)}"
-COMPOSE=(docker compose --project-directory "$ROOT" --env-file "${ENV_FILE:-$ROOT/load-tests/lean.env}" --profile tools)
+# ENV_FILE: defaults to the small-machine sizing; set it empty (ENV_FILE=) for the full-size defaults (CI, 16 GB+).
+ENV_FILE="${ENV_FILE-$ROOT/load-tests/lean.env}"
+COMPOSE=(docker compose --project-directory "$ROOT")
+[ -n "$ENV_FILE" ] && COMPOSE+=(--env-file "$ENV_FILE")
+COMPOSE+=(--profile tools)
 export MSYS_NO_PATHCONV=1
 mkdir -p "$RESULTS"
 

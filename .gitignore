@@ -23,3 +23,6 @@ Thumbs.db
 
 # Load test output
 load-tests/results/
+
+# Helm: packaged dependencies (helm dependency build recreates them from Chart.lock)
+deploy/helm/*/charts/

@@ -29,7 +29,10 @@ RUN_ID="${RUN_ID:-${EXPERIMENT//-/}$(date +%m%d%H%M%S)}"
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 RESULTS="$ROOT/load-tests/results"
-COMPOSE=(docker compose --project-directory "$ROOT" --env-file "${ENV_FILE:-$ROOT/load-tests/lean.env}")
+# ENV_FILE: defaults to the small-machine sizing; set it empty (ENV_FILE=) for the full-size defaults (CI, 16 GB+).
+ENV_FILE="${ENV_FILE-$ROOT/load-tests/lean.env}"
+COMPOSE=(docker compose --project-directory "$ROOT")
+[ -n "$ENV_FILE" ] && COMPOSE+=(--env-file "$ENV_FILE")
 mkdir -p "$RESULTS"
 export MSYS_NO_PATHCONV=1                      # Git Bash: do not rewrite /load-tests/... container paths
 

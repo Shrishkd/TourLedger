@@ -15,13 +15,14 @@ COPY ${MODULE}/target/*.jar app.jar
 RUN java -Djarmode=tools -jar app.jar extract --layers --launcher --destination extracted
 
 FROM eclipse-temurin:21-jre-alpine
-RUN addgroup -S app && adduser -S -G app app
+# Fixed numeric ids: Kubernetes' runAsNonRoot can only verify a numeric USER (deploy/helm sets the same ids).
+RUN addgroup -S -g 10001 app && adduser -S -u 10001 -G app app
 WORKDIR /app
 COPY --from=layers /build/extracted/dependencies/ ./
 COPY --from=layers /build/extracted/spring-boot-loader/ ./
 COPY --from=layers /build/extracted/snapshot-dependencies/ ./
 COPY --from=layers /build/extracted/application/ ./
-USER app
+USER 10001:10001
 # The heap follows the container's memory limit instead of the host's RAM. Exit on OOM: a JVM that keeps running
 # after an OutOfMemoryError is in an unknown state; the orchestrator restarts a clean one.
 ENV JAVA_TOOL_OPTIONS="-XX:MaxRAMPercentage=60 -XX:+ExitOnOutOfMemoryError"

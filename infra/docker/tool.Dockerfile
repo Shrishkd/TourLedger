@@ -2,8 +2,9 @@
 #   docker build -f infra/docker/tool.Dockerfile --build-arg MODULE=tools/invariant-checker -t tourledger/invariant-checker .
 FROM eclipse-temurin:21-jre-alpine
 ARG MODULE
-RUN addgroup -S app && adduser -S -G app app
+# Fixed numeric ids: Kubernetes' runAsNonRoot can only verify a numeric USER (deploy/helm sets the same ids).
+RUN addgroup -S -g 10001 app && adduser -S -u 10001 -G app app
 WORKDIR /app
 COPY ${MODULE}/target/*.jar app.jar
-USER app
+USER 10001:10001
 ENTRYPOINT ["java", "-jar", "/app/app.jar"]
