@@ -39,6 +39,10 @@ gateway's per-customer limit of 2 bookings/s is a feature, not something to load
 
 Either script exits 0 only if the k6 thresholds pass **and** every invariant holds once the run has settled.
 
+The scripts use `lean.env` by default. On a machine with 16 GB or more, run them with `ENV_FILE=` (empty) to get
+the full-size heaps and memory limits, and start compose without `--env-file`. The manual GitHub Actions workflow
+`.github/workflows/load-test.yml` does exactly that.
+
 Useful k6 variables (`docker compose run --rm -e NAME=value k6 run /load-tests/k6/bookings.js`):
 - `SCENARIO`, `RATE`, `DURATION`, `RAMP`, `MAX_VUS`, `RUN_ID`;
 - `MAX_ATTEMPTS` (retries per booking);
