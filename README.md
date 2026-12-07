@@ -5,7 +5,7 @@ be fully compensated**, and every cent is recorded in a **double-entry ledger**.
 load and chaos) distributed-systems fundamentals: sagas, the transactional outbox, CDC, idempotency, schema evolution,
 resilience and observability.
 
-> **Status: Phase 6 of 8.** The booking saga holds suppliers, **charges the customer** through payment-service
+> **Status: Phase 7 of 8.** The booking saga holds suppliers, **charges the customer** through payment-service
 > (async Kafka commands, a simulated PSP with fault injection, unknown outcomes resolved by status lookup, never by
 > charging twice), confirms, or compensates and **refunds**. Customers can **cancel** a confirmed booking: the quote
 > is fixed on supplier working-day deadlines, the customer gets a partial refund, every supplier line is released and
@@ -14,7 +14,10 @@ resilience and observability.
 > forwards a spoof-proof identity, rate-limits per customer in **Redis**, and customers get real **e-mail**
 > (Mailpit locally). **One OpenTelemetry trace follows a booking through all six services, across the outbox and
 > Kafka**. Business metrics, exemplars, symptom-based alerts and a Grafana dashboard answer "are customers and money
-> OK?". See the [roadmap](#roadmap).
+> OK?". Every service runs as a container; k6 load tests and seven scripted chaos experiments end with an
+> **invariant checker** that audits all five databases (no lost or duplicated booking, charge, hold, ledger entry or
+> e-mail). Results, including what is still to be measured: [performance and chaos report](docs/performance-and-chaos.md).
+> See the [roadmap](#roadmap).
 
 ## Guarantees
 
@@ -47,7 +50,8 @@ delivery semantics per hop.
 | [Architecture](docs/architecture.md) | Context, services, saga flows, failure matrix, scaling, observability |
 | [Domain model](docs/domain-model.md) | Aggregates, state machines, invariants, working-day cancellation rules, chart of accounts |
 | [Event catalogue](docs/event-catalogue.md) | Topics, messages, envelope, outbox table, schema evolution rules |
-| [ADRs](docs/adr/README.md) | 11 decisions with alternatives and trade-offs |
+| [ADRs](docs/adr/README.md) | 20 decisions with alternatives and trade-offs |
+| [Performance and chaos report](docs/performance-and-chaos.md) | Targets, method, invariants, measured results, findings, how to reproduce |
 
 ## Tech stack
 
@@ -252,6 +256,22 @@ The whole outbox path can also be checked without compose, against a real Debezi
 ./mvnw -Pe2e -pl services/booking-service -am verify    # runs OutboxDebeziumE2E on top of the normal tests
 ```
 
+### Run the load and chaos tests (Phase 7)
+
+Needs Docker with about 6 GB that the host can keep in RAM. Details: [load-tests/README.md](load-tests/README.md).
+
+```bash
+./mvnw -DskipTests package                                         # the images are built from these jars
+docker compose --env-file load-tests/lean.env --profile apps --profile tools build
+docker compose --env-file load-tests/lean.env --profile apps up -d   booking-service supplier-service payment-service ledger-service notification-service debezium-init
+
+./load-tests/run-load.sh accept 1000 60s     # p99 accept latency < 150 ms at 1,000 bookings/s, then the invariants
+./load-tests/run-load.sh saga 50 3m          # p99 request → CONFIRMED < 2 s with suppliers at 50–200 ms
+./load-tests/chaos/run-all.sh 30 3m          # kill services, a broker, Debezium; freeze Postgres; flaky suppliers/PSP
+
+docker compose --profile tools run --rm invariant-checker           # audit every booking in the databases
+```
+
 ## Repository layout
 
 ```
@@ -260,7 +280,9 @@ libs/event-schemas      Avro schemas = event catalogue as code (+ convention tes
 libs/messaging          outbox writer (+ trace context), idempotent consumer, dead-letter store, replay + admin API
 libs/observability      telemetry conventions: tracing/metrics defaults, correlation id, context propagation, DB gauges
 services/*              six Spring Boot services, hexagonal packages (domain / application / adapter)
-infra/                  topic script, Postgres init, Debezium connectors, Keycloak realm, observability stack configs
+tools/invariant-checker audits all databases after a run: 15 safety/liveness invariants (plain JDBC, unit-tested)
+load-tests/             k6 scenarios, chaos experiments, laptop sizing (lean.env)
+infra/                  image recipes, topic script, Postgres init, Debezium connectors, Keycloak realm, observability configs
 docs/                   architecture, domain model, event catalogue, ADRs
 ```
 
@@ -447,6 +469,39 @@ docs/                   architecture, domain model, event catalogue, ADRs
   - The dead-letter replay template's legacy metrics clashed with Prometheus; it is observed now.
   - `processed_event` markers are now purged (30 days), as promised in ADR-0013.
 
+## What Phase 7 delivers
+
+- **Every service as a container** (compose profile `apps`):
+  - one layered Dockerfile built from the jars Maven tested;
+  - health-checked startup order;
+  - one-shot registration of the outbox connectors.
+- **k6 load tests, open model** (`load-tests/k6/bookings.js`, [ADR-0020](docs/adr/0020-load-and-chaos-verification.md)):
+  - `accept`: ramp to 1,000 bookings/s; p99 accept latency < 150 ms.
+  - `saga`: time to `CONFIRMED` with suppliers at 50–200 ms; p99 < 2 s.
+  - `steady`: background traffic for chaos.
+  - Bookings have three suppliers on a year-long load tour. Clients retry with the **same Idempotency-Key**, as
+    real ones should.
+- **Invariant checker** (`tools/invariant-checker`): the test oracle.
+  - Reads all five databases and checks 15 invariants. The PSP's ledger is the bank statement.
+  - Safety rules: never a second capture, a lost acknowledged booking, a failed booking holding a room, an inventory
+    counter that disagrees with its holds, an unbalanced ledger, a duplicate e-mail.
+  - Liveness rules must clear: every booking final, ledger caught up, customers notified. The time this takes is
+    the convergence time.
+  - Pure checks, unit-tested by breaking one healthy booking at a time (19 tests).
+- **Seven chaos experiments** (`load-tests/chaos`): SIGKILL booking-service, payment-service, a Kafka broker or
+  Debezium; freeze Postgres; flaky suppliers; a PSP that charges and loses the answer. Each runs under steady traffic,
+  measures recovery and ends with the checker.
+- **Results** ([report](docs/performance-and-chaos.md)):
+  - A run during host memory starvation: 320 bookings, 39% of attempts timed out and were retried, 26 retries
+    answered as replays. All 320 bookings exist and confirmed, each charged once: **15/15 invariants**.
+  - The headline throughput and latency figures need a machine where Docker keeps ≥ 6 GB in RAM. They are pending,
+    with the exact commands to produce them. No number from a starved laptop is presented as performance.
+- **Found on the way**:
+  - Debezium's heartbeat failed the booking connector about 10 s after start (no delegate converter for its
+    `Struct`, no heartbeat topic). Integration tests were too short to see it. Fixed.
+  - Kafka needs a 256 MB heap for about 250 partition replicas.
+  - Load is generated inside the Docker network, because Docker Desktop's port proxy stalls under load.
+
 ## Roadmap
 
 | Phase | Scope | Status |
@@ -457,5 +512,5 @@ docs/                   architecture, domain model, event catalogue, ADRs
 | 4 | payment-service + ledger-service, CHARGING step, double-entry, reconciliation, payouts | ✅ |
 | 5 | Gateway (Keycloak JWT, identity headers, Redis rate limiting), customer cancellations, real e-mail | ✅ |
 | 6 | One trace per booking across the outbox, business metrics + exemplars, alerts, Grafana + Tempo | ✅ |
-| 7 | k6 load tests (target ≥ 1,000 bookings/s), chaos tests, results report | ⏳ |
+| 7 | Services in containers, k6 load tests, 7 chaos experiments, invariant checker, results report | ✅ (full-size numbers pending) |
 | 8 | Kubernetes + Helm, GitHub Actions CI/CD, final polish | ⏳ |

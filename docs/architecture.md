@@ -28,6 +28,9 @@
 | RPO for acknowledged requests | 0 |
 | Recovery after a single service crash | < 60 s, saga resumes where it stopped |
 
+How each target is measured, and what has been measured so far:
+**[performance and chaos report](performance-and-chaos.md)** ([ADR-0020](adr/0020-load-and-chaos-verification.md)).
+
 ### Non-goals
 - Real supplier integrations, real PSP, FX conversion, tax, multi-tenant billing.
 - A UI. The API (OpenAPI) is the product surface.
@@ -323,7 +326,10 @@ needs a transactional Connect setup. Correctness never depends on it. See [ADR-0
 | Cancellation arrives at the ledger **after the payout** | Negative obligation set off against the supplier's next payout | No rewrite of paid history; the books still balance |
 | Postgres down | Service readiness fails → gateway returns 503; nothing is acknowledged that wasn't persisted | RPO 0 for acknowledged requests |
 
-Phase 7 turns each row into an automated chaos test.
+Phase 7 scripts the rows that need a running platform as chaos experiments (`load-tests/chaos/run-experiment.sh`:
+service, broker and Connect kills, a frozen Postgres, flaky suppliers and PSP). Each one ends with the invariant
+checker. The other rows are covered by the integration tests of Phases 3–6
+([report](performance-and-chaos.md#chaos-experiments)).
 
 ---
 
@@ -419,7 +425,11 @@ TourLedger/
 │   ├── payment-service/
 │   ├── ledger-service/
 │   └── notification-service/
+├── tools/
+│   └── invariant-checker/       # Phase 7: audits all databases after a run (15 safety/liveness invariants)
+├── load-tests/                  # Phase 7: k6 scenarios, chaos experiments, laptop sizing (lean.env)
 ├── infra/
+│   ├── docker/                  # image recipes (layered Spring Boot services, plain tools)
 │   ├── kafka/create-topics.sh
 │   ├── postgres/init/           # one database + role per service
 │   ├── debezium/                # outbox connector configs + registration script
@@ -429,6 +439,7 @@ TourLedger/
     ├── architecture.md          # this file
     ├── domain-model.md
     ├── event-catalogue.md
+    ├── performance-and-chaos.md # Phase 7 results report
     └── adr/                     # architecture decision records
 ```
 
@@ -442,5 +453,5 @@ TourLedger/
 | 4 | payment-service + ledger-service, saga CHARGING step, double-entry, reconciliation, payouts | ✅ |
 | 5 | Gateway (Keycloak JWT, identity headers, Redis rate limiting, correlation id), customer cancellations, SMTP e-mail | ✅ |
 | 6 | OpenTelemetry traces across the outbox, business metrics, Prometheus alerts, Grafana + Tempo | ✅ |
-| 7 | k6 load tests, chaos tests, results report | ⏳ |
+| 7 | k6 load tests, chaos tests, invariant checker, results report (full-size numbers pending a bigger machine) | ✅ |
 | 8 | Kubernetes + Helm, GitHub Actions CI/CD, final README | ⏳ |
