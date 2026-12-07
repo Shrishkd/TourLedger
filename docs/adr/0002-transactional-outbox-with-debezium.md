@@ -33,6 +33,11 @@ dedicated `debezium` role (REPLICATION + SELECT on `outbox` only), and `max_slot
 | **Postgres LISTEN/NOTIFY** | Not durable: notifications are lost if no listener is connected. |
 
 ## Consequences
+> **Phase 7 note.** The heartbeat (`heartbeat.interval.ms`) needs `value.converter.delegate.converter.type`:
+> `BinaryDataConverter` cannot serialize the heartbeat's `Struct`, and the task failed about 10 s after start. The
+> heartbeat topics are created explicitly by `infra/kafka/create-topics.sh`. Found by running the real platform
+> ([report](../performance-and-chaos.md#findings), F1).
+
 - ➕ Atomicity: an event exists **if and only if** its transaction committed (guarantee G2).
 - ➕ Per-aggregate ordering preserved (WAL order + key = aggregate id).
 - ➕ Trace context survives the async hop via headers.
